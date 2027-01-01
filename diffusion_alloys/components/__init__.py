@@ -41,6 +41,9 @@ from diffusion_alloys.components.rotated_w8a8 import (
     DEFAULT_SMOOTHQUANT_MAX_SCALE,
     DEFAULT_SMOOTHQUANT_MIN_SCALE,
     FWHT_BLOCK_SIZE,
+    TWO_FWHT128_SIG1_WORDS,
+    TWO_FWHT128_SIG2_WORDS,
+    TWO_FWHT128_SUPER_MAX_BLOCKS,
     RotatedW8A8Group128Weight,
     RotatedW8A8PerRowWeight,
     RotatedW8A8Tier,
@@ -52,6 +55,7 @@ from diffusion_alloys.components.rotated_w8a8 import (
     quantize_rotated_w8a8_tier1_fp64,
     quantize_rotated_w8a8_tier2_g128_fp64,
     should_keep_bf16_sensitive,
+    two_fwht128_signed_blocks_fp64,
 )
 from diffusion_alloys.components.state import (
     STATE_ROW_ALIGN_BYTES,
@@ -89,6 +93,9 @@ __all__ = [
     "RotatedW8A8Tier",
     "STATE_ROW_ALIGN_BYTES",
     "StateRegionSpec",
+    "TWO_FWHT128_SIG1_WORDS",
+    "TWO_FWHT128_SIG2_WORDS",
+    "TWO_FWHT128_SUPER_MAX_BLOCKS",
     "TensorCodecChoice",
     "align_up",
     "apply_cfg_fp64",
@@ -110,4 +117,5 @@ __all__ = [
     "resolve_tensor_codec",
     "should_keep_bf16_sensitive",
     "snap_resolution",
+    "two_fwht128_signed_blocks_fp64",
 ]

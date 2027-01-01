@@ -593,3 +593,51 @@ def test_rms_smoothquant_beats_unclamped_amax_under_50x_adaln_and_weight_span() 
         f"expected RMS-SQ >> unclamped amax: {sqnr_rms:.2f} vs {sqnr_amax_raw:.2f} dB"
     )
     assert sqnr_rms > 48.0
+
+
+def test_two_fwht128_orthogonality_and_cross_block_span_recovery() -> None:
+    from diffusion_alloys.components.rotated_w8a8 import (
+        compute_rms_smoothquant_scales_fp64,
+        forward_rotated_w8a8_tier1_fp64,
+        quantize_rotated_w8a8_tier1_fp64,
+        two_fwht128_signed_blocks_fp64,
+    )
+
+    rng = np.random.default_rng(20270303)
+    # Test both single-superblock (K=1024) and multi-superblock (K=10240 -> [40, 40]) orthogonality:
+    # Q^T Q = I => dot(Q(a), Q(b)) == dot(a, b) bit-tight in FP64.
+    for k in (1024, 10240):
+        a = rng.standard_normal((4, k), dtype=np.float64)
+        b = rng.standard_normal((4, k), dtype=np.float64)
+        qa = two_fwht128_signed_blocks_fp64(a)
+        qb = two_fwht128_signed_blocks_fp64(b)
+        assert np.allclose(qa @ qb.T, a @ b.T, atol=1e-10, rtol=1e-10)
+
+    # Cross-block 32x weight energy span + 50x AdaLN outliers: TwoH128 + RMS-SQ must
+    # decisively outperform 1-stage H128 + RMS-SQ by mixing energy across 128-wide blocks.
+    m, k, n = 64, 1024, 256
+    x = rng.standard_normal((m, k), dtype=np.float64)
+    w = rng.standard_normal((n, k), dtype=np.float64) * 0.05
+    x[:, [5, 261, 517, 773]] *= 50.0
+    w[:, 0:128] *= 4.0
+    w[:, 128:256] *= 0.125
+    y_ref = x @ w.T
+
+    a_rms = np.sqrt(np.mean(x**2, axis=0) + 1e-10)
+    w_rms = np.sqrt(np.mean(w**2, axis=0) + 1e-10)
+    s_rms = compute_rms_smoothquant_scales_fp64(a_rms, w_rms, alpha=0.50)
+
+    y_1stage = forward_rotated_w8a8_tier1_fp64(
+        x, quantize_rotated_w8a8_tier1_fp64(w, s_rms, use_two_stage=False), use_two_stage=False
+    )
+    y_2stage = forward_rotated_w8a8_tier1_fp64(
+        x, quantize_rotated_w8a8_tier1_fp64(w, s_rms, use_two_stage=True), use_two_stage=True
+    )
+
+    def _sqnr_db(ref: np.ndarray, approx: np.ndarray) -> float:
+        return 10.0 * np.log10(float(np.sum(ref**2)) / max(float(np.sum((ref - approx) ** 2)), 1e-30))
+
+    sqnr_1 = _sqnr_db(y_ref, y_1stage)
+    sqnr_2 = _sqnr_db(y_ref, y_2stage)
+    assert sqnr_2 > sqnr_1 + 1.5, f"expected TwoH128+RMS >> H128+RMS: {sqnr_2:.2f} vs {sqnr_1:.2f} dB"
+    assert sqnr_2 > 50.0

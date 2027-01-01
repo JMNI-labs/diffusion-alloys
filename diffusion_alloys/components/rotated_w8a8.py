@@ -29,10 +29,35 @@ import numpy as np
 from numpy.typing import NDArray
 
 FWHT_BLOCK_SIZE: int = 128
+TWO_FWHT128_SUPER_MAX_BLOCKS: int = 64
+TWO_FWHT128_SIG1_WORDS: tuple[int, int, int, int] = (
+    0xAA3C5ED3,
+    0x30BCB986,
+    0xBE459CB7,
+    0x88AC9258,
+)
+TWO_FWHT128_SIG2_WORDS: tuple[int, int, int, int] = (
+    0x21EC183E,
+    0x090D9CDB,
+    0x55B5F003,
+    0xFEA9B2E5,
+)
 DEFAULT_SMOOTHQUANT_ALPHA: float = 0.50
 DEFAULT_SMOOTHQUANT_MIN_SCALE: float = 0.05
 DEFAULT_SMOOTHQUANT_MAX_SCALE: float = 20.0
 _INV_SQRT_128: float = 1.0 / float(np.sqrt(float(FWHT_BLOCK_SIZE)))
+
+
+def _rademacher_signs_fp64(words: tuple[int, int, int, int]) -> NDArray[np.float64]:
+    signs = np.empty((FWHT_BLOCK_SIZE,), dtype=np.float64)
+    for j in range(FWHT_BLOCK_SIZE):
+        bit = (words[j >> 5] >> (j & 31)) & 1
+        signs[j] = -1.0 if bit else 1.0
+    return signs
+
+
+_SIG1_FP64: NDArray[np.float64] = _rademacher_signs_fp64(TWO_FWHT128_SIG1_WORDS)
+_SIG2_FP64: NDArray[np.float64] = _rademacher_signs_fp64(TWO_FWHT128_SIG2_WORDS)
 
 _SENSITIVE_LAYER_TOKENS: tuple[str, ...] = (
     "adaln",
@@ -62,6 +87,7 @@ class RotatedW8A8Tier(StrEnum):
     """Verified rotated-W8A8 quantization tiers for diffusion DiT blocks."""
 
     TIER1_SMOOTH_FWHT128_PER_ROW = "w8a8_rot"
+    TIER1_SMOOTH_TWO_FWHT128_PER_ROW = "w8a8_two_rot"
     TIER2_FWHT128_G128 = "w8a8_g128"
 
 
@@ -136,6 +162,53 @@ def fwht128_blocks_fp64(x: NDArray[np.floating]) -> NDArray[np.float64]:
     return blocks.reshape(orig_shape)
 
 
+def two_fwht128_signed_blocks_fp64(x: NDArray[np.floating]) -> NDArray[np.float64]:
+    """Apply exact orthonormal 2-stage signed block-cyclic FWHT128 on the last axis.
+
+    Matches ``grain/include/grain/fwht128.h`` (``grain#57``) bit-for-bit across
+    arbitrary ``K % 128 == 0`` via balanced super-blocks of up to 64 blocks
+    (``<= 8192`` elements per super-block). Since ``Q^T Q = I`` and ``Q`` is
+    applied identically to ``X / s`` online and ``W * s`` offline,
+    ``Q(X / s) @ Q(W * s)^T == X @ W^T`` identically.
+    """
+    arr = np.asarray(x, dtype=np.float64)
+    if arr.ndim < 1:
+        raise ValueError(f"two_fwht128_signed_blocks_fp64 expects ndim >= 1, got {arr.ndim}")
+    k = arr.shape[-1]
+    if k <= 0 or (k % FWHT_BLOCK_SIZE) != 0:
+        raise ValueError(
+            f"two_fwht128_signed_blocks_fp64 requires last dim to be a positive multiple of 128, got {k}"
+        )
+
+    orig_shape = arr.shape
+    num_blks = k // FWHT_BLOCK_SIZE
+    num_sb = (num_blks + TWO_FWHT128_SUPER_MAX_BLOCKS - 1) // TWO_FWHT128_SUPER_MAX_BLOCKS
+    flat = arr.reshape(-1, num_blks, FWHT_BLOCK_SIZE)
+    out = np.empty_like(flat)
+
+    for s in range(num_sb):
+        sb_start = (s * num_blks) // num_sb
+        sb_end = ((s + 1) * num_blks) // num_sb
+        sb_len = sb_end - sb_start
+
+        # Stage 1: SIG1 + orthonormal H128
+        y1 = fwht128_blocks_fp64(flat[:, sb_start:sb_end, :] * _SIG1_FP64[np.newaxis, np.newaxis, :])
+
+        # Stage 1.5: block-cyclic lane4 bijection (b_loc, lane) -> ((b_loc + lane) % sb_len, lane)
+        y1_4 = y1.reshape(flat.shape[0], sb_len, 32, 4)
+        mid_4 = np.empty_like(y1_4)
+        lanes = np.arange(32, dtype=np.int64)
+        for b_loc in range(sb_len):
+            dest_b = (b_loc + lanes) % sb_len
+            mid_4[:, dest_b, lanes, :] = y1_4[:, b_loc, lanes, :]
+
+        # Stage 2: SIG2 + orthonormal H128
+        mid = mid_4.reshape(flat.shape[0], sb_len, FWHT_BLOCK_SIZE)
+        out[:, sb_start:sb_end, :] = fwht128_blocks_fp64(mid * _SIG2_FP64[np.newaxis, np.newaxis, :])
+
+    return out.reshape(orig_shape)
+
+
 def compute_smoothquant_scales_fp64(
     act_absmax: NDArray[np.floating],
     weight_absmax: NDArray[np.floating],
@@ -205,8 +278,10 @@ def compute_rms_smoothquant_scales_fp64(
 def quantize_rotated_w8a8_tier1_fp64(
     weight: NDArray[np.floating],
     smooth_scales: NDArray[np.floating] | None = None,
+    *,
+    use_two_stage: bool = False,
 ) -> RotatedW8A8PerRowWeight:
-    """Pack a ``[N, K]`` DiT weight into Tier-1 SmoothQuant + FWHT128 per-row INT8."""
+    """Pack a ``[N, K]`` DiT weight into Tier-1 RMS-SmoothQuant + FWHT128/TwoH128 per-row INT8."""
     w = np.asarray(weight, dtype=np.float64)
     if w.ndim != 2:
         raise ValueError(f"weight must be 2D [N, K], got shape {w.shape}")
@@ -223,7 +298,8 @@ def quantize_rotated_w8a8_tier1_fp64(
         if not np.all(np.isfinite(s)) or np.any(s <= 0.0):
             raise ValueError("smooth_scales must be strictly positive and finite")
 
-    w_rot = fwht128_blocks_fp64(w * s[np.newaxis, :])
+    scaled = w * s[np.newaxis, :]
+    w_rot = two_fwht128_signed_blocks_fp64(scaled) if use_two_stage else fwht128_blocks_fp64(scaled)
     row_max = np.max(np.abs(w_rot), axis=1)
     row_scales = np.where(row_max > 0.0, row_max / 127.0, 1.0)
     q = np.clip(np.rint(w_rot / row_scales[:, np.newaxis]), -127.0, 127.0).astype(np.int8)
@@ -276,13 +352,20 @@ def quantize_rotated_w8a8_tier2_g128_fp64(
 def forward_rotated_w8a8_tier1_fp64(
     x: NDArray[np.floating],
     packed: RotatedW8A8PerRowWeight,
+    *,
+    use_two_stage: bool = False,
 ) -> NDArray[np.float64]:
-    """FP64 reference for Tier-1 SmoothQuant + FWHT128 per-row W8A8 matmul."""
+    """FP64 reference for Tier-1 SmoothQuant + FWHT128/TwoH128 per-row W8A8 matmul."""
     x_arr = np.asarray(x, dtype=np.float64)
     if x_arr.ndim != 2:
         raise ValueError(f"x must be 2D [M, K], got shape {x_arr.shape}")
     s = packed.smooth_scales_f32.astype(np.float64)
-    x_rot = fwht128_blocks_fp64(x_arr / s[np.newaxis, :])
+    x_scaled = x_arr / s[np.newaxis, :]
+    x_rot = (
+        two_fwht128_signed_blocks_fp64(x_scaled)
+        if use_two_stage
+        else fwht128_blocks_fp64(x_scaled)
+    )
     x_max = np.max(np.abs(x_rot), axis=1)
     x_sc = np.where(x_max > 0.0, x_max / 127.0, 1.0)
     x_q = np.clip(np.rint(x_rot / x_sc[:, np.newaxis]), -127.0, 127.0).astype(np.int64)
