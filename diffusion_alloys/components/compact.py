@@ -30,6 +30,15 @@ _E2M1_DTYPES: frozenset[str] = frozenset(
         "e2m1_nibble",
     }
 )
+_INT8_PAYLOAD_DTYPES: frozenset[str] = frozenset(
+    {
+        "int8",
+        "i8",
+        "w8a8",
+        "w8a8_rot",
+        "w8a8_g128",
+    }
+)
 _NIBBLE_ROLES: frozenset[str] = frozenset(
     {
         "nibble",
@@ -137,6 +146,17 @@ def resolve_tensor_codec(
             codec=CODEC_RAW,
             compressed=False,
             reason="E2M1 4-bit nibbles are NO-GO for lossless entropy coding; RAW passthrough required",
+        )
+
+    # Law 1b: Symmetric INT8 weight payloads (including rotated W8A8) are NO-GO for entropy coding.
+    if dtype_norm in _INT8_PAYLOAD_DTYPES:
+        return TensorCodecChoice(
+            role=role_norm,
+            dtype=dtype_norm,
+            mode=resolved_mode,
+            codec=CODEC_RAW,
+            compressed=False,
+            reason="INT8 payloads are NO-GO for lossless entropy coding; RAW passthrough required",
         )
 
     # Law 2: CompactMode.OFF forces RAW passthrough everywhere.

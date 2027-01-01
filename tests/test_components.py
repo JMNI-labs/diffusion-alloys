@@ -333,6 +333,14 @@ def test_compact_codec_laws_and_e2m1_nibble_nogo() -> None:
         with pytest.raises(ValueError):
             resolve_tensor_codec("weight", "bf16", bad_mode)
 
+    # INT8 weight payloads (including rotated W8A8) are strictly RAW passthrough
+    for mode in CompactMode:
+        for dtype in ("int8", "w8a8", "w8a8_rot", "w8a8_g128"):
+            choice = resolve_tensor_codec("weight", dtype, mode)
+            assert choice.codec == CODEC_RAW
+            assert not choice.compressed
+            assert "NO-GO" in choice.reason
+
     # E2M1 4-bit nibbles are strictly NO-GO (RAW passthrough) in EVERY mode
     for mode in CompactMode:
         for role, dtype in (
@@ -446,3 +454,89 @@ def test_cli_list_filters_and_smelt_forwarding(capsys, monkeypatch) -> None:
     assert cli_main(["plan", "--recipe", "z_image_turbo", "--arm", "bf16"]) == 0
     assert recorded["argv"] == ["plan", "--recipe", "z_image_turbo", "--arm", "bf16"]
     assert recorded["recipes"] is DIFFUSION_RECIPES
+
+
+# ---------------------------------------------------------------------------
+# Rotated W8A8 INT8 (Tier-1 SmoothQuant+FWHT128 & Tier-2 Zero-Cal g128)
+# ---------------------------------------------------------------------------
+
+
+def test_rotated_w8a8_fwht128_orthogonality_and_adaln_20x_outlier_recovery() -> None:
+    from diffusion_alloys.components.rotated_w8a8 import (
+        compute_smoothquant_scales_fp64,
+        forward_rotated_w8a8_tier1_fp64,
+        forward_rotated_w8a8_tier2_g128_fp64,
+        fwht128_blocks_fp64,
+        quantize_rotated_w8a8_tier1_fp64,
+        quantize_rotated_w8a8_tier2_g128_fp64,
+        should_keep_bf16_sensitive,
+    )
+
+    rng = np.random.default_rng(20270101)
+    m, k, n = 64, 512, 256
+    x_raw = rng.standard_normal((m, k), dtype=np.float64)
+    w = rng.standard_normal((n, k), dtype=np.float64) * 0.05
+
+    # Orthonormality: FWHT128 is its own inverse and preserves L2 norms.
+    x_rt = fwht128_blocks_fp64(fwht128_blocks_fp64(x_raw))
+    assert np.allclose(x_rt, x_raw, atol=1e-12, rtol=1e-12)
+    assert np.allclose(
+        np.sum(fwht128_blocks_fp64(x_raw) ** 2, axis=-1),
+        np.sum(x_raw**2, axis=-1),
+        atol=1e-11,
+        rtol=1e-11,
+    )
+
+    # Simulate AdaLN 20x channel outliers on 8 activation channels.
+    x = x_raw.copy()
+    outlier_cols = [3, 17, 129, 144, 260, 301, 390, 455]
+    x[:, outlier_cols] *= 20.0
+    y_ref = x @ w.T
+
+    def _sqnr_db(ref: np.ndarray, approx: np.ndarray) -> float:
+        sig = float(np.sum(ref**2))
+        err = float(np.sum((ref - approx) ** 2))
+        return 10.0 * np.log10(sig / max(err, 1e-30))
+
+    # Naive unrotated per-row W8A8 baseline
+    x_sc = np.max(np.abs(x), axis=1, keepdims=True) / 127.0
+    w_sc = np.max(np.abs(w), axis=1, keepdims=True) / 127.0
+    x_q = np.clip(np.rint(x / x_sc), -127, 127)
+    w_q = np.clip(np.rint(w / w_sc), -127, 127)
+    y_naive = (x_q @ w_q.T) * x_sc * w_sc.T
+    sqnr_naive = _sqnr_db(y_ref, y_naive)
+
+    # Tier-1: SmoothQuant alpha=0.50 + FWHT128 per-row INT8 (0 extra bytes)
+    s = compute_smoothquant_scales_fp64(
+        np.max(np.abs(x), axis=0),
+        np.max(np.abs(w), axis=0),
+        alpha=0.50,
+    )
+    t1_packed = quantize_rotated_w8a8_tier1_fp64(w, smooth_scales=s)
+    assert t1_packed.weight_i8.shape == (n, k)
+    assert t1_packed.weight_i8.dtype == np.int8
+    y_t1 = forward_rotated_w8a8_tier1_fp64(x, t1_packed)
+    sqnr_t1 = _sqnr_db(y_ref, y_t1)
+
+    # Tier-2: Zero-calibration FWHT128 + g128 INT8 (group-major FP16 scales)
+    t2_packed = quantize_rotated_w8a8_tier2_g128_fp64(w)
+    assert t2_packed.weight_i8.shape == (n, k)
+    assert t2_packed.group_scales_f16.shape == (k // 128, n)
+    assert t2_packed.group_scales_f16.dtype == np.float16
+    y_t2 = forward_rotated_w8a8_tier2_g128_fp64(x, t2_packed)
+    sqnr_t2 = _sqnr_db(y_ref, y_t2)
+
+    # Both rotated tiers must decisively crush naive W8A8 under 20x AdaLN outliers.
+    assert sqnr_t1 > sqnr_naive + 10.0, f"expected Tier-1 >> naive: {sqnr_t1:.2f} vs {sqnr_naive:.2f} dB"
+    assert sqnr_t2 > sqnr_naive + 8.0, f"expected Tier-2 >> naive: {sqnr_t2:.2f} vs {sqnr_naive:.2f} dB"
+    assert sqnr_t1 > 45.0
+    assert sqnr_t2 > 41.0
+
+    # Sensitive-layer & K%128 alignment guard
+    assert should_keep_bf16_sensitive("blocks.0.adaLN_modulation.1.weight", in_features=3072)
+    assert should_keep_bf16_sensitive("x_embedder.proj.weight", in_features=64)
+    assert should_keep_bf16_sensitive("final_layer.linear.weight", in_features=3072)
+    assert should_keep_bf16_sensitive("vae.decoder.conv_out.weight", in_features=128)
+    assert should_keep_bf16_sensitive("blocks.0.attn.qkv.weight", in_features=192)  # K % 128 != 0
+    assert not should_keep_bf16_sensitive("blocks.0.attn.qkv.weight", in_features=3072)
+    assert not should_keep_bf16_sensitive("blocks.12.mlp.fc1.weight", in_features=3840)
