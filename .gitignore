@@ -1,0 +1,26 @@
+# OS / Editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+
+# Model weights, caches, rendered media, and runtime cores
+*.safetensors
+*.gguf
+*.ingot
+*.mtlarchive
+*.mp4
+*.wav
+*.png
+*.webp

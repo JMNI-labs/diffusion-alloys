@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "diffusion-alloys"
+version = "0.1.0"
+description = "Official image, image-edit, and audio-video diffusion model recipes, components, and FP64 references for superalloy"
+readme = "README.md"
+license = { text = "AGPL-3.0-or-later" }
+authors = [{ name = "diffusion-alloys contributors" }]
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.0",
+    "safetensors>=0.4",
+]
+
+[project.urls]
+Repository = "https://github.com/JMNI-labs/diffusion-alloys"
+
+[project.optional-dependencies]
+prepare = [
+    "torch>=2.4",
+    "diffusers>=0.32",
+    "transformers>=4.48",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+diffusion-alloys = "diffusion_alloys.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["diffusion_alloys*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = ["-ra", "--strict-markers"]
