@@ -540,3 +540,56 @@ def test_rotated_w8a8_fwht128_orthogonality_and_adaln_20x_outlier_recovery() -> 
     assert should_keep_bf16_sensitive("blocks.0.attn.qkv.weight", in_features=192)  # K % 128 != 0
     assert not should_keep_bf16_sensitive("blocks.0.attn.qkv.weight", in_features=3072)
     assert not should_keep_bf16_sensitive("blocks.12.mlp.fc1.weight", in_features=3840)
+
+
+def test_rms_smoothquant_beats_unclamped_amax_under_50x_adaln_and_weight_span() -> None:
+    from diffusion_alloys.components.rotated_w8a8 import (
+        compute_rms_smoothquant_scales_fp64,
+        compute_smoothquant_scales_fp64,
+        forward_rotated_w8a8_tier1_fp64,
+        quantize_rotated_w8a8_tier1_fp64,
+    )
+
+    rng = np.random.default_rng(20270202)
+    m, k, n = 64, 512, 256
+    x_cal = rng.standard_normal((m, k), dtype=np.float64)
+    x_eval = rng.standard_normal((m, k), dtype=np.float64)
+    w = rng.standard_normal((n, k), dtype=np.float64) * 0.05
+
+    # Persistent 50x AdaLN outliers + 32x block weight span + transient calibration spikes
+    # on normal weight columns (a_max over-reacts and blows up W*s across every row,
+    # whereas RMS-SQ is governed by L2 energy and median-clamped to [0.05, 20.0]).
+    x_cal[:, [5, 133, 261, 389]] *= 50.0
+    x_eval[:, [5, 133, 261, 389]] *= 50.0
+    x_cal[0, [19, 200, 350]] = 500.0
+    w[:, 0:128] *= 4.0
+    w[:, 128:256] *= 0.125
+    w[0, [5, 133, 261, 389]] *= 40.0  # single-row weight outlier skews w_max vs w_rms
+    y_ref = x_eval @ w.T
+
+    def _sqnr_db(ref: np.ndarray, approx: np.ndarray) -> float:
+        sig = float(np.sum(ref**2))
+        err = float(np.sum((ref - approx) ** 2))
+        return 10.0 * np.log10(sig / max(err, 1e-30))
+
+    s_amax_raw = compute_smoothquant_scales_fp64(
+        np.max(np.abs(x_cal), axis=0),
+        np.max(np.abs(w), axis=0),
+        alpha=0.50,
+        min_scale=1e-4,
+        max_scale=1e4,
+        normalize_median=False,
+    )
+    a_rms = np.sqrt(np.mean(x_cal**2, axis=0) + 1e-10)
+    w_rms = np.sqrt(np.mean(w**2, axis=0) + 1e-10)
+    s_rms = compute_rms_smoothquant_scales_fp64(a_rms, w_rms, alpha=0.50)
+
+    assert np.all(s_rms >= 0.05) and np.all(s_rms <= 20.0)
+    y_amax_raw = forward_rotated_w8a8_tier1_fp64(x_eval, quantize_rotated_w8a8_tier1_fp64(w, s_amax_raw))
+    y_rms = forward_rotated_w8a8_tier1_fp64(x_eval, quantize_rotated_w8a8_tier1_fp64(w, s_rms))
+    sqnr_amax_raw = _sqnr_db(y_ref, y_amax_raw)
+    sqnr_rms = _sqnr_db(y_ref, y_rms)
+    assert sqnr_rms > sqnr_amax_raw + 2.0, (
+        f"expected RMS-SQ >> unclamped amax: {sqnr_rms:.2f} vs {sqnr_amax_raw:.2f} dB"
+    )
+    assert sqnr_rms > 48.0

@@ -30,6 +30,8 @@ from numpy.typing import NDArray
 
 FWHT_BLOCK_SIZE: int = 128
 DEFAULT_SMOOTHQUANT_ALPHA: float = 0.50
+DEFAULT_SMOOTHQUANT_MIN_SCALE: float = 0.05
+DEFAULT_SMOOTHQUANT_MAX_SCALE: float = 20.0
 _INV_SQRT_128: float = 1.0 / float(np.sqrt(float(FWHT_BLOCK_SIZE)))
 
 _SENSITIVE_LAYER_TOKENS: tuple[str, ...] = (
@@ -140,14 +142,16 @@ def compute_smoothquant_scales_fp64(
     *,
     alpha: float = DEFAULT_SMOOTHQUANT_ALPHA,
     eps: float = 1e-5,
-    min_scale: float = 1e-4,
-    max_scale: float = 1e4,
+    min_scale: float = DEFAULT_SMOOTHQUANT_MIN_SCALE,
+    max_scale: float = DEFAULT_SMOOTHQUANT_MAX_SCALE,
+    normalize_median: bool = True,
 ) -> NDArray[np.float64]:
-    """Compute per-channel SmoothQuant migration vector ``s`` (``alpha=0.50`` default).
+    """Compute per-channel amax SmoothQuant migration vector ``s`` (``alpha=0.50`` default).
 
-    ``s_j = clamp(max(|X_:,j|)^alpha / max(|W_:,j|)^(1 - alpha), min_scale, max_scale)``.
-    At export, weights scale by ``diag(s)`` before ``FWHT128``; online
-    activations scale by ``diag(1/s)`` before ``FWHT128``.
+    When ``normalize_median=True`` (recommended), scales are normalized by
+    ``max(median(s), eps)`` and clamped to ``[min_scale, max_scale]``
+    (default ``[0.05, 20.0]``) to prevent quiet-column blow-up. Prefer
+    :func:`compute_rms_smoothquant_scales_fp64` for ``FWHT128``-rotated DiT layers.
     """
     if not (0.0 <= alpha <= 1.0):
         raise ValueError(f"SmoothQuant alpha must be in [0.0, 1.0], got {alpha}")
@@ -158,7 +162,44 @@ def compute_smoothquant_scales_fp64(
     a_safe = np.maximum(np.abs(a), eps)
     w_safe = np.maximum(np.abs(w), eps)
     scales = np.power(a_safe, alpha) / np.power(w_safe, 1.0 - alpha)
+    if normalize_median:
+        med = max(float(np.median(scales)), eps)
+        scales = scales / med
     return np.clip(scales, min_scale, max_scale)
+
+
+def compute_rms_smoothquant_scales_fp64(
+    act_rms: NDArray[np.floating],
+    weight_rms: NDArray[np.floating],
+    *,
+    alpha: float = DEFAULT_SMOOTHQUANT_ALPHA,
+    eps: float = 1e-5,
+    min_scale: float = DEFAULT_SMOOTHQUANT_MIN_SCALE,
+    max_scale: float = DEFAULT_SMOOTHQUANT_MAX_SCALE,
+) -> NDArray[np.float64]:
+    """Compute H128-Optimal RMS-SmoothQuant migration vector ``s`` (Tier-1 default).
+
+    Post-``FWHT128`` block maxima are governed by per-block L2 (RMS) energy
+    rather than single-channel L_inf maxima. Computes:
+
+        s = clamp((max(a_rms, eps)^alpha / max(w_rms, eps)^(1 - alpha)) / max(median, eps),
+                  min_scale, max_scale)
+
+    Strictly positive and 100% drop-in compatible with
+    ``fwht128_smooth_quant_int8_per_row_bf16`` and ``gemm_w8a8_int8_bf16_64x128``
+    (zero kernel changes).
+    """
+    if not (0.0 <= alpha <= 1.0):
+        raise ValueError(f"RMS-SmoothQuant alpha must be in [0.0, 1.0], got {alpha}")
+    a = np.asarray(act_rms, dtype=np.float64)
+    w = np.asarray(weight_rms, dtype=np.float64)
+    if a.ndim != 1 or w.ndim != 1 or a.shape != w.shape:
+        raise ValueError(f"act_rms {a.shape} and weight_rms {w.shape} must be matching 1D arrays")
+    a_safe = np.maximum(np.abs(a), eps)
+    w_safe = np.maximum(np.abs(w), eps)
+    scales = np.power(a_safe, alpha) / np.power(w_safe, 1.0 - alpha)
+    med = max(float(np.median(scales)), eps)
+    return np.clip(scales / med, min_scale, max_scale)
 
 
 def quantize_rotated_w8a8_tier1_fp64(
