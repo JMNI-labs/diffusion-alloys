@@ -326,6 +326,13 @@ def test_compact_codec_laws_and_e2m1_nibble_nogo() -> None:
     assert resolve_tensor_codec("vae", "bf16", CompactMode.MAX).codec == CODEC_BF16_EXP_PAIR_HUFF_V2
     assert resolve_tensor_codec("weight", "mxfp8", CompactMode.MAX).codec == CODEC_FP8_EXP_PAIR_HUFF_4X
 
+    # Strict lowercase string parity with superalloy#55 (--compact CLI)
+    assert resolve_tensor_codec("weight", "bf16", "auto").codec == CODEC_BF16_EXP_PAIR_HUFF_V2
+    assert resolve_tensor_codec("scale", "ue8m0", "max").codec == CODEC_UE8M0_2B
+    for bad_mode in ("AUTO", "Max", " auto ", "off ", "fast", ""):
+        with pytest.raises(ValueError):
+            resolve_tensor_codec("weight", "bf16", bad_mode)
+
     # E2M1 4-bit nibbles are strictly NO-GO (RAW passthrough) in EVERY mode
     for mode in CompactMode:
         for role, dtype in (

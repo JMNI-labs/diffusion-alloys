@@ -112,7 +112,19 @@ def resolve_tensor_codec(
     if not isinstance(dtype, str) or not dtype.strip():
         raise ValueError(f"dtype must be a non-empty string, got {dtype!r}")
 
-    resolved_mode = mode if isinstance(mode, CompactMode) else CompactMode(mode.strip().lower())
+    if isinstance(mode, CompactMode):
+        resolved_mode = mode
+    elif isinstance(mode, str):
+        try:
+            resolved_mode = CompactMode(mode)
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid compact mode {mode!r}: expected one of 'off', 'scales', 'auto', 'max' (strict lowercase)"
+            ) from exc
+    else:
+        raise ValueError(
+            f"invalid compact mode {mode!r}: expected CompactMode or strict lowercase str"
+        )
     role_norm = role.strip().lower()
     dtype_norm = dtype.strip().lower()
 
