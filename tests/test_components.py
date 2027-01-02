@@ -398,6 +398,10 @@ def test_full_roadmap_registry_completeness_and_smelt_compatibility() -> None:
             assert recipe.status is DiffusionRecipeStatus.SPEC_ONLY
             assert recipe.is_implemented is True
             assert recipe.implemented_module == "diffusion_alloys.recipes.qwen_image_21"
+        elif name == "magi2":
+            assert recipe.status is DiffusionRecipeStatus.EXPORTER_READY
+            assert recipe.is_implemented is True
+            assert recipe.implemented_module == "diffusion_alloys.recipes.magi2"
         else:
             assert recipe.status is DiffusionRecipeStatus.PLANNED
             assert recipe.is_implemented is False
@@ -413,7 +417,13 @@ def test_full_roadmap_registry_completeness_and_smelt_compatibility() -> None:
 
     magi2 = get_recipe("magi2")
     assert magi2.audio_vae_architecture == "EAR_VAE"
-    assert [a.name for a in magi2.quant_arms] == ["sinter_4bit", "mxfp4", "nvfp4"]
+    assert magi2.iteration_bounds.supports_cfg is False
+    assert magi2.iteration_bounds.default_shift == 7.0
+    assert [a.name for a in magi2.quant_arms] == [
+        "w6a16_sage2",
+        "w6a16_bf16",
+        "bf16",
+    ]
     assert len(recipes_by_modality("audio-video")) == 2
 
 
@@ -439,15 +449,16 @@ def test_cli_list_filters_and_smelt_forwarding(capsys, monkeypatch) -> None:
         "minimax_h3_image",
     ]
 
-    # Implemented-only returns the 2 Qwen-Image-2.1 planner-ready recipes
+    # Implemented-only returns the 2 Qwen-Image-2.1 planner-ready recipes + magi2
     assert cli_main(["--list-recipes", "--implemented-only", "--json"]) == 0
     impl_payload = json.loads(capsys.readouterr().out)
-    assert impl_payload["total_count"] == 2
+    assert impl_payload["total_count"] == 3
     assert [r["name"] for r in impl_payload["recipes"]] == [
         "qwen_image_21_turbo",
         "qwen_image_21",
+        "magi2",
     ]
-    assert impl_payload["implemented_count"] == 2
+    assert impl_payload["implemented_count"] == 3
 
     # Forwarding to smelt.cli.main passes explicit DIFFUSION_RECIPES tuple
     recorded: dict[str, object] = {}
