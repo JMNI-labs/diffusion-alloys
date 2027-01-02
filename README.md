@@ -6,14 +6,14 @@ Official image, image-edit, and audio-video diffusion model recipes, reusable
 offline components, and FP64 numerical references for preparing runtime cores
 served by [superalloy](https://github.com/JMNI-labs/superalloy) on Apple silicon.
 
-`diffusion-alloys` is a standalone Option-A parallel sibling repository at the
-top of the three-repo acyclic DAG:
+`diffusion-alloys` is a standalone parallel recipe repository at the top of the
+Superalloy acyclic DAG:
 
 ```text
 grain (private · JMNI Labs LLC)  ←  superalloy  ←  diffusion-alloys
 ```
 
-It has **zero dependency on `alloys`** (the LLM/VLM recipe repository).
+It has **zero dependency on `alloys`** (the private LLM/VLM recipe repository).
 
 ## Design Principles
 
@@ -64,9 +64,16 @@ When `smelt` is installed in the same environment, preparation subcommands
 (`plan`, `export`, `debug-serve`, `rebuild`) forward directly to
 `smelt.cli.main(..., recipes=DIFFUSION_RECIPES)`.
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), [CLA.md](CLA.md), and [AGENTS.md](AGENTS.md)
+for pull request workflow, CLA sign-off, AI policy, and verification gates.
+
 ## License
 
-Copyright © 2026 **JMNI Labs LLC** (<https://superalloy.dev>).
+Copyright © 2026–2027 **JMNI Labs LLC** (<https://superalloy.dev>).
 
-Licensed under the **GNU Affero General Public License v3.0 or later**
-(`AGPL-3.0-or-later`).
+Dual-licensed under the **GNU Affero General Public License v3.0 or later**
+([`LICENSE`](LICENSE)) or a **Commercial License** from JMNI Labs LLC
+([`COMMERCIAL_LICENSE.md`](COMMERCIAL_LICENSE.md)) for proprietary and
+closed-source network deployments.
