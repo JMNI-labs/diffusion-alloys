@@ -27,6 +27,7 @@ Pure Python/NumPy + ``smelt`` ABI implementation (zero ``torch``, ``diffusers``,
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -89,6 +90,7 @@ QWEN3_VL_8B_FFN_SIZE: int = 12_288
 QWEN3_VL_8B_NUM_Q_HEADS: int = 32
 QWEN3_VL_8B_NUM_KV_HEADS: int = 8
 QWEN3_VL_8B_HEAD_DIM: int = 128
+QWEN3_VL_8B_ROPE_THETA: float = 5_000_000.0
 
 DEFAULT_QWEN21_BUCKETS: tuple[tuple[int, int], ...] = (
     (1024, 1024),
@@ -188,6 +190,47 @@ def build_qwen21_text_weight_layout(cfg: Qwen21ModelConfig) -> tuple[dict[str, i
     return offsets, align_up(max(cursor, 16_384), 16_384)
 
 
+def _site_id_to_export_name(site_id: str) -> str:
+    """Map compact block site id (``b0.qkv``) to canonical DiT ``export_name``."""
+    b_str, leaf = site_id.split(".", 1)
+    b = b_str[1:]
+    if leaf in ("qkv", "out"):
+        return f"transformer_blocks.{b}.attn.{leaf}.weight"
+    if leaf == "gate_up":
+        return f"transformer_blocks.{b}.img_mlp.gate_up.weight"
+    if leaf == "down":
+        return f"transformer_blocks.{b}.img_mlp.out.weight"
+    raise ValueError(f"Unknown DiT site_id: {site_id!r}")
+
+
+def _build_qwen3_vl_rope_inv_freq(head_dim: int, theta: float = QWEN3_VL_8B_ROPE_THETA) -> NDArray[np.float32]:
+    idx = np.arange(0, head_dim, 2, dtype=np.float64)
+    return (1.0 / np.power(float(theta), idx / float(head_dim))).astype("<f4")
+
+
+def _precompute_turbo_adaln_tables(
+    *,
+    linear_1: NDArray[np.floating],
+    linear_2: NDArray[np.floating],
+    modulation_1: NDArray[np.floating],
+    norm_out_linear: NDArray[np.floating],
+    sigmas: Sequence[float] = QWEN21_TURBO_SAMPLE_SIGMAS,
+) -> tuple[bytes, bytes]:
+    """FP64 precomputation of ``prefix_mod_t0_bf16`` [4*H] and ``norm_out_scales_bf16`` [N, H]."""
+    ts = np.array([*sigmas, 0.0], dtype=np.float64) * 1000.0
+    half = linear_1.shape[1] // 2
+    freqs = np.exp(-math.log(10000.0) * np.arange(0, half, dtype=np.float64) / float(half))
+    args = ts[:, np.newaxis] * freqs[np.newaxis, :]
+    t_proj = np.concatenate([np.cos(args), np.sin(args)], axis=-1)
+    h1 = t_proj @ np.asarray(linear_1, dtype=np.float64).T
+    h1 = h1 / (1.0 + np.exp(-h1))
+    temb = h1 @ np.asarray(linear_2, dtype=np.float64).T
+    temb_silu = temb / (1.0 + np.exp(-temb))
+    prefix_mod_t0 = temb_silu[-1] @ np.asarray(modulation_1, dtype=np.float64).T  # [4*H]
+    norm_out_scales = temb_silu[:-1] @ np.asarray(norm_out_linear, dtype=np.float64).T  # [N, H]
+    return f32_to_bf16_bytes(prefix_mod_t0), f32_to_bf16_bytes(norm_out_scales)
+
+
 def build_qwen21_dit_weight_layout(
     cfg: Qwen21ModelConfig,
     dit_plan: QwenImage21ExportPlan,
@@ -195,7 +238,11 @@ def build_qwen21_dit_weight_layout(
     bucket_pairs: Sequence[tuple[int, int]],
     num_steps: int,
 ) -> tuple[dict[str, int], int]:
-    """Assign deterministic 256 B-aligned byte offsets inside ``weights.dit``."""
+    """Assign deterministic 256 B-aligned byte offsets inside ``weights.dit``.
+
+    Every key matches the ``dit.<key>`` payload emitted by
+    ``pack_qwen21_checkpoint_weights`` / ``build_prepared_artifacts`` 1:1.
+    """
     offsets: dict[str, int] = {}
     cursor = 0
 
@@ -234,10 +281,10 @@ def build_qwen21_dit_weight_layout(
     _alloc("zero_shift_bf16", h * 2)
     _alloc("ones_gamma_bf16", h * 2)
 
-    # 3. Per-block Q/K RMSNorm + 4 linear projection sites (exact arm format)
+    # 3. Per-block Q/K RMSNorm + 4 linear projection sites (canonical export_name keys)
     for b in range(cfg.dit_num_layers):
-        _alloc(f"b{b}.norm_q", cfg.dit_head_dim * 4)
-        _alloc(f"b{b}.norm_k", cfg.dit_head_dim * 4)
+        _alloc(f"transformer_blocks.{b}.attn.norm_q.weight", cfg.dit_head_dim * 4)
+        _alloc(f"transformer_blocks.{b}.attn.norm_k.weight", cfg.dit_head_dim * 4)
         for site_suffix, n_out, k_in in (
             ("qkv", 3 * h, h),
             ("out", h, h),
@@ -245,16 +292,17 @@ def build_qwen21_dit_weight_layout(
             ("down", h, ffn),
         ):
             site_id = f"b{b}.{site_suffix}"
+            exp_name = _site_id_to_export_name(site_id)
             prec = site_precision.get(site_id, dit_plan.arm)
             if prec == "bf16":
-                _alloc(f"{site_id}.bf16", n_out * k_in * 2)
+                _alloc(exp_name, n_out * k_in * 2)
             elif prec in ("w8a8_rot", "w8a8_two_rot"):
-                _alloc(f"{site_id}.i8", n_out * k_in)
-                _alloc(f"{site_id}.row_scale", n_out * 4)
-                _alloc(f"{site_id}.inv_smooth", k_in * 4)
+                _alloc(f"{exp_name}.i8", n_out * k_in)
+                _alloc(f"{exp_name}.row_scale", n_out * 4)
+                _alloc(f"{exp_name}.inv_smooth", k_in * 4)
             elif prec == "w8a8_g128":
-                _alloc(f"{site_id}.i8", n_out * k_in)
-                _alloc(f"{site_id}.g128_scale", n_out * (k_in // 128) * 2)
+                _alloc(f"{exp_name}.i8", n_out * k_in)
+                _alloc(f"{exp_name}.g128_scale", n_out * (k_in // 128) * 2)
             else:
                 raise ValueError(f"Unsupported planned precision {prec!r} for {site_id}")
 
@@ -300,6 +348,7 @@ def _emit_dit_linear(
 ) -> None:
     from smelt.preparation.programs import BarrierKind, SymbolicArgBinding
 
+    exp_name = _site_id_to_export_name(site_id)
     if arm_name == "bf16" or site_id in promoted:
         recorder.dispatch(
             "gemm_bf16_out_128x64",
@@ -309,7 +358,7 @@ def _emit_dit_linear(
             bindings=(
                 SymbolicArgBinding.buffer(0, scratch_alloc_id, in_slot, label="A_bf16"),
                 SymbolicArgBinding.buffer(
-                    1, dit_weights_alloc_id, dit_weight_offsets[f"{site_id}.bf16"], label=f"{site_id}.bf16"
+                    1, dit_weights_alloc_id, dit_weight_offsets[exp_name], label=exp_name
                 ),
                 SymbolicArgBinding.buffer(2, scratch_alloc_id, out_slot, label="C_bf16"),
                 SymbolicArgBinding.buffer(3, params_alloc_id, next_param(64), label=f"{site_id}.gemm_p"),
@@ -330,19 +379,19 @@ def _emit_dit_linear(
             SymbolicArgBinding.buffer(
                 3,
                 dit_weights_alloc_id,
-                dit_weight_offsets[f"{site_id}.inv_smooth"],
-                label=f"{site_id}.inv_smooth",
+                dit_weight_offsets[f"{exp_name}.inv_smooth"],
+                label=f"{exp_name}.inv_smooth",
             )
         )
         prep_args.append(
             SymbolicArgBinding.buffer(4, params_alloc_id, next_param(32), label=f"{site_id}.prep_p")
         )
-        w_scale_key = f"{site_id}.row_scale"
+        w_scale_key = f"{exp_name}.row_scale"
     else:
         prep_args.append(
             SymbolicArgBinding.buffer(3, params_alloc_id, next_param(32), label=f"{site_id}.prep_p")
         )
-        w_scale_key = f"{site_id}.g128_scale"
+        w_scale_key = f"{exp_name}.g128_scale"
 
     recorder.dispatch(
         act_prep_kernel,
@@ -361,7 +410,7 @@ def _emit_dit_linear(
         bindings=(
             SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_xq, label="A_i8"),
             SymbolicArgBinding.buffer(
-                1, dit_weights_alloc_id, dit_weight_offsets[f"{site_id}.i8"], label=f"{site_id}.w_i8"
+                1, dit_weights_alloc_id, dit_weight_offsets[f"{exp_name}.i8"], label=f"{exp_name}.i8"
             ),
             SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_ascale, label="a_scale"),
             SymbolicArgBinding.buffer(
@@ -835,10 +884,16 @@ def record_qwen21_encode_program(
                 SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_q, label="Q"),
                 SymbolicArgBinding.buffer(1, state_alloc_id, k_cache_off, label=f"prefix_kv_k.b{b}"),
                 SymbolicArgBinding.buffer(
-                    2, dit_weights_alloc_id, dit_weight_offsets[f"b{b}.norm_q"], label=f"b{b}.norm_q"
+                    2,
+                    dit_weights_alloc_id,
+                    dit_weight_offsets[f"transformer_blocks.{b}.attn.norm_q.weight"],
+                    label=f"transformer_blocks.{b}.attn.norm_q.weight",
                 ),
                 SymbolicArgBinding.buffer(
-                    3, dit_weights_alloc_id, dit_weight_offsets[f"b{b}.norm_k"], label=f"b{b}.norm_k"
+                    3,
+                    dit_weights_alloc_id,
+                    dit_weight_offsets[f"transformer_blocks.{b}.attn.norm_k.weight"],
+                    label=f"transformer_blocks.{b}.attn.norm_k.weight",
                 ),
                 SymbolicArgBinding.buffer(4, dit_weights_alloc_id, txt_pos_off, label="txt_pos_ids"),
                 SymbolicArgBinding.buffer(5, dit_weights_alloc_id, inv_freq_off, label="inv_freq"),
@@ -1207,10 +1262,16 @@ def record_qwen21_denoise_program(
                 SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_q, label="Q"),
                 SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_k, label="K"),
                 SymbolicArgBinding.buffer(
-                    2, dit_weights_alloc_id, dit_weight_offsets[f"b{b}.norm_q"], label=f"b{b}.norm_q"
+                    2,
+                    dit_weights_alloc_id,
+                    dit_weight_offsets[f"transformer_blocks.{b}.attn.norm_q.weight"],
+                    label=f"transformer_blocks.{b}.attn.norm_q.weight",
                 ),
                 SymbolicArgBinding.buffer(
-                    3, dit_weights_alloc_id, dit_weight_offsets[f"b{b}.norm_k"], label=f"b{b}.norm_k"
+                    3,
+                    dit_weights_alloc_id,
+                    dit_weight_offsets[f"transformer_blocks.{b}.attn.norm_k.weight"],
+                    label=f"transformer_blocks.{b}.attn.norm_k.weight",
                 ),
                 SymbolicArgBinding.buffer(4, dit_weights_alloc_id, pos_ids_off, label="pos_ids_3d"),
                 SymbolicArgBinding.buffer(5, dit_weights_alloc_id, inv_freq_off, label="inv_freq"),
@@ -1431,6 +1492,52 @@ def record_qwen21_denoise_program(
     return {"scratch_bytes": scratch_bytes, "param_bytes": param_cursor}
 
 
+def _emit_static_constant_payloads(
+    payloads: dict[str, bytes],
+    cfg: Qwen21ModelConfig,
+    bucket_pairs: Sequence[tuple[int, int]],
+    num_steps: int,
+    *,
+    prefix_mod_t0_bf16: bytes | None = None,
+    norm_out_scales_bf16: bytes | None = None,
+) -> None:
+    """Emit all RoPE, sigma, AdaLN, and VAE constant tables bound by recorded programs."""
+    t_idx = np.arange(cfg.max_text_tokens, dtype=np.int32)
+    txt_pos = np.stack([t_idx, t_idx, t_idx], axis=-1)
+
+    payloads["text.rope_inv_freq_f32"] = _build_qwen3_vl_rope_inv_freq(cfg.text_head_dim).tobytes()
+    payloads["dit.inv_freq_f32"] = build_qwen21_inv_freq(QWEN21_AXES_DIMS_ROPE).astype("<f4").tobytes()
+    payloads["dit.turbo_sigmas_f32"] = np.array([*QWEN21_TURBO_SAMPLE_SIGMAS, 0.0], dtype="<f4").tobytes()
+    payloads["dit.txt_pos_ids_i32"] = txt_pos.astype("<i4").tobytes()
+    for w, hh in bucket_pairs:
+        pos = build_qwen21_3d_pos_ids(
+            cfg.max_text_tokens,
+            hh // cfg.vae_scale_factor,
+            w // cfg.vae_scale_factor,
+            cached_decode_only=True,
+        )
+        payloads[f"dit.pos_ids_{w}x{hh}_i32"] = pos.astype("<i4").tobytes()
+
+    payloads["dit.prefix_mod_t0_bf16"] = (
+        prefix_mod_t0_bf16
+        if prefix_mod_t0_bf16 is not None
+        else f32_to_bf16_bytes(np.zeros((4 * cfg.dit_hidden_size,), dtype=np.float32))
+    )
+    payloads["dit.norm_out_scales_bf16"] = (
+        norm_out_scales_bf16
+        if norm_out_scales_bf16 is not None
+        else f32_to_bf16_bytes(np.zeros((num_steps, cfg.dit_hidden_size), dtype=np.float32))
+    )
+    payloads["dit.zero_shift_bf16"] = f32_to_bf16_bytes(np.zeros((cfg.dit_hidden_size,), dtype=np.float32))
+    payloads["dit.ones_gamma_bf16"] = f32_to_bf16_bytes(np.ones((cfg.dit_hidden_size,), dtype=np.float32))
+    payloads["vae.latents_mean_f32"] = np.array(
+        QWEN21_VAE_LATENTS_MEAN[: cfg.latent_channels], dtype="<f4"
+    ).tobytes()
+    payloads["vae.latents_std_f32"] = np.array(
+        QWEN21_VAE_LATENTS_STD[: cfg.latent_channels], dtype="<f4"
+    ).tobytes()
+
+
 def pack_qwen21_checkpoint_weights(
     checkpoint_dir: str | Path,
     *,
@@ -1440,13 +1547,17 @@ def pack_qwen21_checkpoint_weights(
     outlier_rms_ratio_threshold: float = DEFAULT_EXTREME_OUTLIER_RMS_RATIO,
     smoothquant_alpha: float = DEFAULT_SMOOTHQUANT_ALPHA,
     config: Qwen21ModelConfig | None = None,
+    buckets: Sequence[tuple[int, int]] = DEFAULT_QWEN21_BUCKETS,
+    num_steps: int = 8,
+    require_all_components: bool = False,
 ) -> tuple[dict[str, bytes], dict[str, Any]]:
     """Pack real ``Qwen-Image-2.1(-Turbo)`` HF safetensors weights in pure NumPy (zero ``torch``).
 
-    Reads ``transformer/`` and ``vae/`` safetensors shards, fuses QKV and GateUp
-    weights, applies Tier-1 RMS-SmoothQuant + FWHT128/TwoH128 (or Tier-2 g128 /
-    BF16) with automatic ``act_rms_ratio > 100x`` BF16 promotion, packs 128 B-aligned
-    ``im2col`` BF16 VAE decoder weights, and emits static RoPE / sigma tables.
+    Reads ``transformer/``, ``text_encoder/``, and ``vae/`` safetensors shards,
+    fuses QKV and GateUp weights, applies Tier-1 RMS-SmoothQuant + FWHT128/TwoH128
+    (or Tier-2 g128 / BF16) with automatic ``act_rms_ratio > 100x`` BF16 promotion,
+    packs 128 B-aligned ``im2col`` BF16 VAE decoder weights, precomputes FP64
+    AdaLN modulation tables, and emits all RoPE / sigma / constant tables.
     """
     root = Path(checkpoint_dir)
     cfg = config or Qwen21ModelConfig()
@@ -1466,18 +1577,28 @@ def pack_qwen21_checkpoint_weights(
         "compact_mode": cm.value,
         "outlier_promoted_sites": list(dit_plan.outlier_promoted_sites),
         "packed_dit_tensors": 0,
+        "packed_text_tensors": 0,
         "packed_vae_tensors": 0,
     }
 
-    # 1. Pack DiT transformer weights
+    # 1. Pack DiT transformer weights & precompute FP64 AdaLN tables
     dit_dir = root / "transformer" if (root / "transformer").is_dir() else root
     dit_store = CheckpointTensorStore(dit_dir)
+    adaln_sources: dict[str, NDArray[np.float32]] = {}
     for planned in dit_plan.tensors:
         if len(planned.source_keys) == 1:
             arr = dit_store.read_f32(planned.source_keys[0])
         else:
             parts = [dit_store.read_f32(k) for k in planned.source_keys]
             arr = np.concatenate(parts, axis=0)
+
+        if planned.export_name in (
+            "time_text_embed.timestep_embedder.linear_1.weight",
+            "time_text_embed.timestep_embedder.linear_2.weight",
+            "modulation.1.weight",
+            "norm_out.linear.weight",
+        ):
+            adaln_sources[planned.export_name] = arr
 
         # Bake QwenImage21 ZeroCenterRMSNorm (`1 + weight`) directly for txt_in.text_norm.weight
         if planned.export_name == "txt_in.text_norm.weight":
@@ -1512,13 +1633,67 @@ def pack_qwen21_checkpoint_weights(
             raise ValueError(f"Unsupported planned precision: {planned.precision!r}")
         summary["packed_dit_tensors"] += 1
 
-    # 2. Pack AutoencoderKLQwenImage21 decoder weights (if vae/ directory present)
+    # 2. Pack Qwen3-VL-8B text encoder weights keyed by build_qwen21_text_weight_layout
+    text_dir = root / "text_encoder"
+    if require_all_components and not text_dir.is_dir():
+        raise FileNotFoundError(f"Required text_encoder/ checkpoint directory not found under {root}")
+    if text_dir.is_dir():
+        text_store = CheckpointTensorStore(text_dir)
+        payloads["text.embed_tokens.weight"] = f32_to_bf16_bytes(
+            text_store.read_f32("model.language_model.embed_tokens.weight")
+        )
+        summary["packed_text_tensors"] += 1
+        for layer in range(cfg.text_num_layers):
+            src_p = f"model.language_model.layers.{layer}"
+            lp = f"l{layer}"
+            payloads[f"text.{lp}.input_layernorm"] = np.ascontiguousarray(
+                text_store.read_f32(f"{src_p}.input_layernorm.weight"), dtype="<f4"
+            ).tobytes()
+            qkv = np.concatenate(
+                [
+                    text_store.read_f32(f"{src_p}.self_attn.q_proj.weight"),
+                    text_store.read_f32(f"{src_p}.self_attn.k_proj.weight"),
+                    text_store.read_f32(f"{src_p}.self_attn.v_proj.weight"),
+                ],
+                axis=0,
+            )
+            payloads[f"text.{lp}.qkv"] = f32_to_bf16_bytes(qkv)
+            payloads[f"text.{lp}.q_norm"] = np.ascontiguousarray(
+                text_store.read_f32(f"{src_p}.self_attn.q_norm.weight"), dtype="<f4"
+            ).tobytes()
+            payloads[f"text.{lp}.k_norm"] = np.ascontiguousarray(
+                text_store.read_f32(f"{src_p}.self_attn.k_norm.weight"), dtype="<f4"
+            ).tobytes()
+            payloads[f"text.{lp}.o_proj"] = f32_to_bf16_bytes(
+                text_store.read_f32(f"{src_p}.self_attn.o_proj.weight")
+            )
+            payloads[f"text.{lp}.post_attention_layernorm"] = np.ascontiguousarray(
+                text_store.read_f32(f"{src_p}.post_attention_layernorm.weight"), dtype="<f4"
+            ).tobytes()
+            gu = np.concatenate(
+                [
+                    text_store.read_f32(f"{src_p}.mlp.gate_proj.weight"),
+                    text_store.read_f32(f"{src_p}.mlp.up_proj.weight"),
+                ],
+                axis=0,
+            )
+            payloads[f"text.{lp}.gate_up"] = f32_to_bf16_bytes(gu)
+            payloads[f"text.{lp}.down_proj"] = f32_to_bf16_bytes(
+                text_store.read_f32(f"{src_p}.mlp.down_proj.weight")
+            )
+            summary["packed_text_tensors"] += 8
+
+    # 3. Pack AutoencoderKLQwenImage21 decoder weights
     vae_dir = root / "vae"
+    if require_all_components and not vae_dir.is_dir():
+        raise FileNotFoundError(f"Required vae/ checkpoint directory not found under {root}")
     if vae_dir.is_dir():
         vae_store = CheckpointTensorStore(vae_dir)
         for v_ten in vae_plan.tensors:
             if v_ten.key not in vae_store:
                 if v_ten.kind == "bias":
+                    payloads[f"vae.{v_ten.key}"] = np.zeros(v_ten.source_shape, dtype="<f4").tobytes()
+                    summary["packed_vae_tensors"] += 1
                     continue
                 raise KeyError(
                     f"Missing required VAE checkpoint tensor {v_ten.key!r} "
@@ -1531,12 +1706,21 @@ def pack_qwen21_checkpoint_weights(
                 payloads[f"vae.{v_ten.key}"] = np.ascontiguousarray(arr.reshape(-1), dtype="<f4").tobytes()
             summary["packed_vae_tensors"] += 1
 
-    # 3. Static 3-axis RoPE inv_freq, native Turbo sigmas, and VAE latent stats
-    payloads["dit.inv_freq_f32"] = build_qwen21_inv_freq(QWEN21_AXES_DIMS_ROPE).astype("<f4").tobytes()
-    sigmas = np.array([*QWEN21_TURBO_SAMPLE_SIGMAS, 0.0], dtype="<f4")
-    payloads["dit.turbo_sigmas_f32"] = sigmas.tobytes()
-    payloads["vae.latents_mean_f32"] = np.array(QWEN21_VAE_LATENTS_MEAN[: cfg.latent_channels], dtype="<f4").tobytes()
-    payloads["vae.latents_std_f32"] = np.array(QWEN21_VAE_LATENTS_STD[: cfg.latent_channels], dtype="<f4").tobytes()
+    # 4. Precomputed AdaLN tables + static RoPE / sigma / VAE constant tables
+    prefix_mod_t0_bf16, norm_out_scales_bf16 = _precompute_turbo_adaln_tables(
+        linear_1=adaln_sources["time_text_embed.timestep_embedder.linear_1.weight"],
+        linear_2=adaln_sources["time_text_embed.timestep_embedder.linear_2.weight"],
+        modulation_1=adaln_sources["modulation.1.weight"],
+        norm_out_linear=adaln_sources["norm_out.linear.weight"],
+    )
+    _emit_static_constant_payloads(
+        payloads,
+        cfg,
+        buckets,
+        num_steps,
+        prefix_mod_t0_bf16=prefix_mod_t0_bf16,
+        norm_out_scales_bf16=norm_out_scales_bf16,
+    )
 
     return payloads, summary
 
@@ -1903,18 +2087,12 @@ def build_prepared_artifacts(
             act_rms_by_site=act_rms_by_site,
             outlier_rms_ratio_threshold=outlier_rms_ratio_threshold,
             config=cfg,
+            buckets=bucket_pairs,
+            num_steps=default_steps,
+            require_all_components=True,
         )
     else:
-        # Emit static RoPE + sigma + bucket 3D pos_id tables even in plan-only exports
-        weight_payloads["dit.inv_freq_f32"] = build_qwen21_inv_freq(QWEN21_AXES_DIMS_ROPE).astype("<f4").tobytes()
-        weight_payloads["dit.turbo_sigmas_f32"] = np.array(
-            [*QWEN21_TURBO_SAMPLE_SIGMAS, 0.0], dtype="<f4"
-        ).tobytes()
-        for w, h in bucket_pairs:
-            pos = build_qwen21_3d_pos_ids(
-                0, h // cfg.vae_scale_factor, w // cfg.vae_scale_factor, cached_decode_only=True
-            )
-            weight_payloads[f"dit.pos_ids_{w}x{h}_i32"] = pos.astype("<i4").tobytes()
+        _emit_static_constant_payloads(weight_payloads, cfg, bucket_pairs, default_steps)
 
     inspection_summary = {
         "recipe": recipe_name,

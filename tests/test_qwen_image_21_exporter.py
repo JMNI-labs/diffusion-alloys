@@ -524,3 +524,139 @@ def test_qwen21_recorded_programs_verify_offsets_dataflow_and_vae_scratch() -> N
     assert short_arts.catalog.get("qwen21_encode_32x32") is not None
     assert short_arts.catalog.get("qwen21_denoise_32x32") is not None
     assert short_arts.catalog.get("qwen21_decode_32x32") is not None
+
+    # R2-B2 & R2-SF1: Plan-only exports emit all static AdaLN/RoPE tables with frame == max_text_tokens
+    for key in (
+        "text.rope_inv_freq_f32",
+        "dit.inv_freq_f32",
+        "dit.turbo_sigmas_f32",
+        "dit.txt_pos_ids_i32",
+        "dit.pos_ids_32x32_i32",
+        "dit.prefix_mod_t0_bf16",
+        "dit.norm_out_scales_bf16",
+        "dit.zero_shift_bf16",
+        "dit.ones_gamma_bf16",
+        "vae.latents_mean_f32",
+        "vae.latents_std_f32",
+    ):
+        assert key in short_arts.weight_payloads and len(short_arts.weight_payloads[key]) > 0
+    pos_img = np.frombuffer(short_arts.weight_payloads["dit.pos_ids_32x32_i32"], dtype="<i4").reshape(-1, 3)
+    assert np.all(pos_img[:, 0] == short_cfg.max_text_tokens)
+
+
+@pytest.mark.skipif(not _has_smelt(), reason="superalloy smelt package not on PYTHONPATH")
+def test_qwen21_full_checkpoint_export_emits_every_bound_layout_key(tmp_path: Path) -> None:
+    """Regression test for R2-B1, R2-B2, R2-SF1, and R2-S1:
+    Verifies a full transformer + text_encoder + vae checkpoint export emits a non-empty
+    payload for every single key in text_weight_offsets, dit_weight_offsets, and vae_offsets.
+    """
+    from diffusion_alloys.recipes.qwen_image_21 import plan_qwen_image_21_dit_weights
+    from diffusion_alloys.recipes.qwen_image_21_exporter import (
+        build_prepared_artifacts,
+        build_qwen21_dit_weight_layout,
+        build_qwen21_text_weight_layout,
+    )
+
+    rng = np.random.default_rng(202705)
+    tiny_vae = Qwen21VaeConfig(
+        decoder_base_dim=4,
+        z_dim=8,
+        out_channels=4,
+        dim_mult=(1, 2),
+        num_res_blocks=1,
+        temperal_upsample=(False,),
+        scale_factor_spatial=2,
+    )
+    cfg = Qwen21ModelConfig(
+        dit_num_layers=1,
+        dit_hidden_size=128,
+        dit_ffn_size=256,
+        dit_num_heads=1,
+        dit_head_dim=128,
+        latent_channels=8,
+        vae_scale_factor=2,
+        vae_out_channels=4,
+        text_num_layers=1,
+        text_hidden_size=128,
+        text_ffn_size=256,
+        text_num_q_heads=1,
+        text_num_kv_heads=1,
+        text_head_dim=128,
+        vocab_size=64,
+        max_text_tokens=16,
+        vae=tiny_vae,
+    )
+
+    def _bf16(shape: tuple[int, ...]) -> tuple[str, tuple[int, ...], bytes]:
+        return ("BF16", shape, f32_to_bf16_bytes((rng.standard_normal(shape) * 0.02).astype(np.float32)))
+
+    # 1. transformer/
+    dit_tensors = {
+        "img_in.weight": _bf16((128, 8)),
+        "txt_in.text_norm.weight": _bf16((128,)),
+        "txt_in.in_layer.weight": _bf16((128, 128)),
+        "txt_in.out_layer.weight": _bf16((128, 128)),
+        "time_text_embed.timestep_embedder.linear_1.weight": _bf16((128, 256)),
+        "time_text_embed.timestep_embedder.linear_2.weight": _bf16((128, 128)),
+        "modulation.1.weight": _bf16((512, 128)),
+        "norm_out.linear.weight": _bf16((128, 128)),
+        "proj_out.weight": _bf16((8, 128)),
+        "transformer_blocks.0.attn.norm_q.weight": _bf16((128,)),
+        "transformer_blocks.0.attn.norm_k.weight": _bf16((128,)),
+        "transformer_blocks.0.attn.to_q.weight": _bf16((128, 128)),
+        "transformer_blocks.0.attn.to_k.weight": _bf16((128, 128)),
+        "transformer_blocks.0.attn.to_v.weight": _bf16((128, 128)),
+        "transformer_blocks.0.attn.to_out.0.weight": _bf16((128, 128)),
+        "transformer_blocks.0.img_mlp.gate_layer.weight": _bf16((256, 128)),
+        "transformer_blocks.0.img_mlp.proj.weight": _bf16((256, 128)),
+        "transformer_blocks.0.img_mlp.out.weight": _bf16((128, 256)),
+    }
+    write_simple_safetensors(tmp_path / "transformer" / "diffusion_pytorch_model.safetensors", dit_tensors)
+
+    # 2. text_encoder/
+    te_tensors = {
+        "model.language_model.embed_tokens.weight": _bf16((64, 128)),
+        "model.language_model.layers.0.input_layernorm.weight": _bf16((128,)),
+        "model.language_model.layers.0.self_attn.q_proj.weight": _bf16((128, 128)),
+        "model.language_model.layers.0.self_attn.k_proj.weight": _bf16((128, 128)),
+        "model.language_model.layers.0.self_attn.v_proj.weight": _bf16((128, 128)),
+        "model.language_model.layers.0.self_attn.q_norm.weight": _bf16((128,)),
+        "model.language_model.layers.0.self_attn.k_norm.weight": _bf16((128,)),
+        "model.language_model.layers.0.self_attn.o_proj.weight": _bf16((128, 128)),
+        "model.language_model.layers.0.post_attention_layernorm.weight": _bf16((128,)),
+        "model.language_model.layers.0.mlp.gate_proj.weight": _bf16((256, 128)),
+        "model.language_model.layers.0.mlp.up_proj.weight": _bf16((256, 128)),
+        "model.language_model.layers.0.mlp.down_proj.weight": _bf16((128, 256)),
+    }
+    write_simple_safetensors(tmp_path / "text_encoder" / "model.safetensors", te_tensors)
+
+    # 3. vae/
+    vae_plan = plan_qwen21_vae_decoder_weights(tiny_vae)
+    vae_tensors = {vt.key: _bf16(vt.source_shape) for vt in vae_plan.tensors}
+    write_simple_safetensors(tmp_path / "vae" / "diffusion_pytorch_model.safetensors", vae_tensors)
+
+    buckets = ((32, 32),)
+    arts = build_prepared_artifacts(
+        arm_name="w8a8_rot",
+        checkpoint_path=tmp_path,
+        buckets=buckets,
+        config=cfg,
+    )
+
+    dit_plan = plan_qwen_image_21_dit_weights("w8a8_rot", num_layers=cfg.dit_num_layers)
+    text_offsets, _ = build_qwen21_text_weight_layout(cfg)
+    dit_offsets, _ = build_qwen21_dit_weight_layout(cfg, dit_plan, bucket_pairs=buckets, num_steps=8)
+
+    # Every single bound layout key MUST exist as a non-empty emitted payload!
+    for k in text_offsets:
+        assert f"text.{k}" in arts.weight_payloads and len(arts.weight_payloads[f"text.{k}"]) > 0
+    for k in dit_offsets:
+        assert f"dit.{k}" in arts.weight_payloads and len(arts.weight_payloads[f"dit.{k}"]) > 0
+    for vt in vae_plan.tensors:
+        assert f"vae.{vt.key}" in arts.weight_payloads and len(arts.weight_payloads[f"vae.{vt.key}"]) > 0
+    assert "vae.latents_mean_f32" in arts.weight_payloads
+    assert "vae.latents_std_f32" in arts.weight_payloads
+
+    # R2-SF1: Cached-decode image 3D pos_ids carry frame == max_text_tokens
+    pos_img = np.frombuffer(arts.weight_payloads["dit.pos_ids_32x32_i32"], dtype="<i4").reshape(-1, 3)
+    assert np.all(pos_img[:, 0] == cfg.max_text_tokens)

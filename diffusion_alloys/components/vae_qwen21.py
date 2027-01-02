@@ -639,7 +639,7 @@ def record_qwen21_vae_decode_program(
     ) -> None:
         k_aligned = align_up_elems(c_in * k_size * k_size, BF16_ROW_ALIGN_ELEMS)
         w_off = weight_offsets[f"{prefix}.weight"]
-        b_off = weight_offsets.get(f"{prefix}.bias")
+        b_off = weight_offsets[f"{prefix}.bias"]
 
         for y0 in range(0, h_cur, VAE_IM2COL_STRIP_ROWS):
             strip_h = min(VAE_IM2COL_STRIP_ROWS, h_cur - y0)
@@ -681,33 +681,21 @@ def record_qwen21_vae_decode_program(
                 barrier_before=BarrierKind.DEVICE_FLUSH,
                 label=f"{prefix}{strip_suffix}.gemm",
             )
-            # 3. Transpose [strip_m, C_out] -> NCHW rows [y0..y0+strip_h) with optional bias add
+            # 3. Transpose [strip_m, C_out] -> NCHW rows [y0..y0+strip_h) with conv bias add
             p_scat = _next_param(32)
-            scat_bindings = [
-                SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_gemm_out, label="C_rowmajor"),
-                SymbolicArgBinding.buffer(1, out_alloc, out_off, label="out_nchw"),
-            ]
-            if b_off is not None:
-                scat_bindings.append(
-                    SymbolicArgBinding.buffer(2, weights_alloc_id, b_off, label=f"{prefix}.bias")
-                )
-                scat_bindings.append(
-                    SymbolicArgBinding.buffer(
-                        3, params_alloc_id, p_scat, label=f"{prefix}{strip_suffix}.scatter_p"
-                    )
-                )
-            else:
-                scat_bindings.append(
-                    SymbolicArgBinding.buffer(
-                        2, params_alloc_id, p_scat, label=f"{prefix}{strip_suffix}.scatter_p"
-                    )
-                )
             recorder.dispatch(
                 "vae_scatter_strip_bias_bf16",
                 "vae_scatter_strip_bias_bf16",
                 grid=(_div_ceil(c_out * m, 256), 1, 1),
                 tg=(256, 1, 1),
-                bindings=tuple(scat_bindings),
+                bindings=(
+                    SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_gemm_out, label="C_rowmajor"),
+                    SymbolicArgBinding.buffer(1, out_alloc, out_off, label="out_nchw"),
+                    SymbolicArgBinding.buffer(2, weights_alloc_id, b_off, label=f"{prefix}.bias"),
+                    SymbolicArgBinding.buffer(
+                        3, params_alloc_id, p_scat, label=f"{prefix}{strip_suffix}.scatter_p"
+                    ),
+                ),
                 barrier_before=BarrierKind.DEVICE_FLUSH,
                 label=f"{prefix}{strip_suffix}.scatter_bias",
             )
