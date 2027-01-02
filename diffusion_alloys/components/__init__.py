@@ -37,6 +37,7 @@ from diffusion_alloys.components.resolutions import (
     snap_resolution,
 )
 from diffusion_alloys.components.rotated_w8a8 import (
+    DEFAULT_EXTREME_OUTLIER_RMS_RATIO,
     DEFAULT_SMOOTHQUANT_ALPHA,
     DEFAULT_SMOOTHQUANT_MAX_SCALE,
     DEFAULT_SMOOTHQUANT_MIN_SCALE,
@@ -54,6 +55,7 @@ from diffusion_alloys.components.rotated_w8a8 import (
     fwht128_blocks_fp64,
     quantize_rotated_w8a8_tier1_fp64,
     quantize_rotated_w8a8_tier2_g128_fp64,
+    should_keep_bf16_for_outliers,
     should_keep_bf16_sensitive,
     two_fwht128_signed_blocks_fp64,
 )
@@ -75,6 +77,7 @@ __all__ = [
     "CODEC_UE8M0_2B",
     "CODEC_UE8M0_4B",
     "CompactMode",
+    "DEFAULT_EXTREME_OUTLIER_RMS_RATIO",
     "DEFAULT_SMOOTHQUANT_ALPHA",
     "DEFAULT_SMOOTHQUANT_MAX_SCALE",
     "DEFAULT_SMOOTHQUANT_MIN_SCALE",
@@ -115,6 +118,7 @@ __all__ = [
     "quantize_rotated_w8a8_tier1_fp64",
     "quantize_rotated_w8a8_tier2_g128_fp64",
     "resolve_tensor_codec",
+    "should_keep_bf16_for_outliers",
     "should_keep_bf16_sensitive",
     "snap_resolution",
     "two_fwht128_signed_blocks_fp64",

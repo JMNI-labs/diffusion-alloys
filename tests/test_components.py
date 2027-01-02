@@ -390,9 +390,14 @@ def test_full_roadmap_registry_completeness_and_smelt_compatibility() -> None:
         assert recipe.rung == rung
         assert recipe.modality is modality
         assert recipe.iteration_bounds.default_steps == steps
-        assert recipe.status is DiffusionRecipeStatus.PLANNED
-        assert recipe.is_implemented is False
-        assert recipe.implemented_module is None
+        if name in ("qwen_image_21_turbo", "qwen_image_21"):
+            assert recipe.status is DiffusionRecipeStatus.SPEC_ONLY
+            assert recipe.is_implemented is True
+            assert recipe.implemented_module == "diffusion_alloys.recipes.qwen_image_21"
+        else:
+            assert recipe.status is DiffusionRecipeStatus.PLANNED
+            assert recipe.is_implemented is False
+            assert recipe.implemented_module is None
         assert recipe.compact_profile.nibble_codec == CODEC_RAW
 
     # Spot-check RGBA, multi-ref, and MAGI-2 Rung-3 specs
@@ -430,11 +435,15 @@ def test_cli_list_filters_and_smelt_forwarding(capsys, monkeypatch) -> None:
         "minimax_h3_image",
     ]
 
-    # Implemented-only returns 0 recipes honestly in initial scaffold
+    # Implemented-only returns the 2 Qwen-Image-2.1 planner-ready recipes
     assert cli_main(["--list-recipes", "--implemented-only", "--json"]) == 0
     impl_payload = json.loads(capsys.readouterr().out)
-    assert impl_payload["total_count"] == 0
-    assert impl_payload["implemented_count"] == 0
+    assert impl_payload["total_count"] == 2
+    assert [r["name"] for r in impl_payload["recipes"]] == [
+        "qwen_image_21_turbo",
+        "qwen_image_21",
+    ]
+    assert impl_payload["implemented_count"] == 2
 
     # Forwarding to smelt.cli.main passes explicit DIFFUSION_RECIPES tuple
     recorded: dict[str, object] = {}
@@ -641,3 +650,57 @@ def test_two_fwht128_orthogonality_and_cross_block_span_recovery() -> None:
     sqnr_2 = _sqnr_db(y_ref, y_2stage)
     assert sqnr_2 > sqnr_1 + 1.5, f"expected TwoH128+RMS >> H128+RMS: {sqnr_2:.2f} vs {sqnr_1:.2f} dB"
     assert sqnr_2 > 50.0
+
+
+def test_qwen_image_21_recipe_export_plan_and_rope_coords() -> None:
+    from diffusion_alloys.components.rotated_w8a8 import should_keep_bf16_for_outliers
+    from diffusion_alloys.recipes.qwen_image_21 import (
+        QWEN21_TURBO_SAMPLE_SIGMAS,
+        build_qwen21_3d_pos_ids,
+        build_qwen21_inv_freq,
+        plan_qwen_image_21_dit_weights,
+    )
+
+    assert len(QWEN21_TURBO_SAMPLE_SIGMAS) == 8
+    assert QWEN21_TURBO_SAMPLE_SIGMAS[0] == 1.0
+
+    # Verify exact 3-axis RoPE inverse frequencies and negative centered spatial coords
+    inv_freq = build_qwen21_inv_freq()
+    assert inv_freq.shape == (64,)
+    assert inv_freq.dtype == np.float32
+    assert abs(float(inv_freq[0]) - 1.0) < 1e-6
+    assert abs(float(inv_freq[8]) - 1.0) < 1e-6  # axis 1 starts at pair 8
+    assert abs(float(inv_freq[36]) - 1.0) < 1e-6  # axis 2 starts at pair 8 + 28 = 36
+
+    pos_full = build_qwen21_3d_pos_ids(prefix_len=12, height_lat=64, width_lat=64)
+    assert pos_full.shape == (12 + 4096, 3)
+    assert pos_full.dtype == np.int32
+    assert np.array_equal(pos_full[0], [0, 0, 0])
+    assert np.array_equal(pos_full[11], [11, 11, 11])
+    assert np.array_equal(pos_full[12], [12, -32, -32])
+    assert np.array_equal(pos_full[-1], [12, 31, 31])
+
+    pos_cached = build_qwen21_3d_pos_ids(prefix_len=12, height_lat=64, width_lat=64, cached_decode_only=True)
+    assert pos_cached.shape == (4096, 3)
+    assert np.array_equal(pos_cached, pos_full[12:])
+
+    # Verify automatic extreme-outlier BF16 promotion matches real Qwen-Image-2.1-Turbo b5/b6.down
+    normal_rms = np.ones(12288, dtype=np.float64)
+    normal_rms[0] = 35.0
+    assert should_keep_bf16_for_outliers(normal_rms)[0] is False
+
+    spike_rms = np.ones(12288, dtype=np.float64)
+    spike_rms[42] = 351.95
+    keep, ratio = should_keep_bf16_for_outliers(spike_rms)
+    assert keep is True and abs(ratio - 351.95) < 1e-6
+
+    act_rms_by_site = {"b5.down": spike_rms, "b6.down": spike_rms, "b11.down": normal_rms}
+    plan = plan_qwen_image_21_dit_weights("w8a8_rot", compact_mode="auto", act_rms_by_site=act_rms_by_site)
+    assert plan.outlier_promoted_sites == ("b5.down", "b6.down")
+    assert plan.total_params == 7_115_124_736
+    # 9 sensitive globals + 64 Q/K norm weights + 2 promoted outlier downs = 75 bf16 tensors;
+    # 32*4 - 2 = 126 quantized fused trunk tensors.
+    assert sum(1 for t in plan.tensors if t.precision == "w8a8_rot") == 126
+    assert sum(1 for t in plan.tensors if t.precision == "bf16") == 75
+    assert all(t.codec == CODEC_RAW for t in plan.tensors if t.precision == "w8a8_rot")
+    assert plan.estimated_dit_bytes < 7_400_000_000  # ~7.1 GiB vs 13.25 GiB raw BF16!
