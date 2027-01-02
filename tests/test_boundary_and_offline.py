@@ -24,7 +24,7 @@ PACKAGE_ROOT = REPO_ROOT / "diffusion_alloys"
 
 FORBIDDEN_PACKAGE_IMPORTS: frozenset[str] = frozenset({"alloys"})
 FORBIDDEN_HEAVY_OFFLINE_IMPORTS: frozenset[str] = frozenset(
-    {"torch", "diffusers", "transformers", "alloys"}
+    {"torch", "diffusers", "transformers", "spandrel", "cv2", "mlx", "alloys"}
 )
 FORBIDDEN_ENV_ATTRIBUTES: frozenset[str] = frozenset({"environ", "getenv"})
 FORBIDDEN_DISCOVERY_NAMES: frozenset[str] = frozenset({"entry_points", "iter_modules"})
@@ -161,14 +161,14 @@ def test_offline_runtime_import_isolation_in_process_and_subprocess(capsys) -> N
     import diffusion_alloys.recipes
 
     assert diffusion_alloys.__version__ == "0.1.0"
-    assert len(diffusion_alloys.recipes.DIFFUSION_RECIPES) == 9
+    assert len(diffusion_alloys.recipes.DIFFUSION_RECIPES) == 10
     assert diffusion_alloys.components.STATE_ROW_ALIGN_BYTES == 256
 
     rc = cli.main(["--list-recipes", "--json"])
     assert rc == 0
     captured = capsys.readouterr()
     payload = json.loads(captured.out)
-    assert payload["total_count"] == 9
+    assert payload["total_count"] == 10
     for forbidden in FORBIDDEN_HEAVY_OFFLINE_IMPORTS:
         assert forbidden not in sys.modules, f"{forbidden!r} leaked into sys.modules"
 
@@ -178,7 +178,7 @@ def test_offline_runtime_import_isolation_in_process_and_subprocess(capsys) -> N
         "import diffusion_alloys.recipes, diffusion_alloys.cli; "
         "rc = diffusion_alloys.cli.main(['--list-recipes', '--json']); "
         "assert rc == 0; "
-        "leaked = [m for m in ('torch', 'diffusers', 'transformers', 'alloys') if m in sys.modules]; "
+        "leaked = [m for m in ('torch', 'diffusers', 'transformers', 'spandrel', 'cv2', 'mlx', 'alloys') if m in sys.modules]; "
         "assert not leaked, f'leaked modules: {leaked}'"
     )
     proc = subprocess.run(

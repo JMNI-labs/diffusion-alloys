@@ -376,6 +376,7 @@ def test_full_roadmap_registry_completeness_and_smelt_compatibility() -> None:
         "qwen_image_21_turbo": ("Qwen/Qwen-Image-2.1-Turbo", 1, DiffusionModality.IMAGE, 8),
         "qwen_image_21": ("Qwen/Qwen-Image-2.1", 1, DiffusionModality.IMAGE, 28),
         "qwen_image_edit": ("Qwen/Qwen-Image-Edit", 1, DiffusionModality.IMAGE_EDIT, 28),
+        "realesrgan_x2plus": ("xinntao/Real-ESRGAN", 1, DiffusionModality.IMAGE, 1),
         "minimax_h3_image": ("MiniMaxAI/MiniMax-H3-Image", 2, DiffusionModality.IMAGE, 6),
         "flux2_klein": ("black-forest-labs/FLUX.2-klein-4B", 2, DiffusionModality.IMAGE, 4),
         "flux2_dev": ("black-forest-labs/FLUX.2-dev", 2, DiffusionModality.IMAGE, 28),
@@ -402,6 +403,11 @@ def test_full_roadmap_registry_completeness_and_smelt_compatibility() -> None:
             assert recipe.status is DiffusionRecipeStatus.EXPORTER_READY
             assert recipe.is_implemented is True
             assert recipe.implemented_module == "diffusion_alloys.recipes.magi2"
+        elif name == "realesrgan_x2plus":
+            assert recipe.status is DiffusionRecipeStatus.EXPORTER_READY
+            assert recipe.is_implemented is True
+            assert recipe.has_exporter is True
+            assert recipe.implemented_module == "diffusion_alloys.recipes.realesrgan"
         else:
             assert recipe.status is DiffusionRecipeStatus.PLANNED
             assert recipe.is_implemented is False
@@ -433,8 +439,9 @@ def test_cli_list_filters_and_smelt_forwarding(capsys, monkeypatch) -> None:
     assert cli_main(["--list-recipes"]) == 0
     table_out = capsys.readouterr().out
     assert "z_image_turbo" in table_out
+    assert "realesrgan_x2plus" in table_out
     assert "magi2" in table_out
-    assert "Summary: 9 total" in table_out
+    assert "Summary: 10 total" in table_out
 
     # Modality filter + JSON output
     assert cli_main(["--list-recipes", "--modality", "audio-video", "--json"]) == 0
@@ -450,16 +457,18 @@ def test_cli_list_filters_and_smelt_forwarding(capsys, monkeypatch) -> None:
         "minimax_h3_image",
     ]
 
-    # Implemented-only returns the 2 Qwen-Image-2.1 planner-ready recipes + magi2
+    # Implemented-only returns Qwen-Image-2.1 (2), RealESRGAN_x2plus, and MAGI-2
     assert cli_main(["--list-recipes", "--implemented-only", "--json"]) == 0
     impl_payload = json.loads(capsys.readouterr().out)
-    assert impl_payload["total_count"] == 3
+    assert impl_payload["total_count"] == 4
     assert [r["name"] for r in impl_payload["recipes"]] == [
         "qwen_image_21_turbo",
         "qwen_image_21",
+        "realesrgan_x2plus",
         "magi2",
     ]
-    assert impl_payload["implemented_count"] == 3
+    assert impl_payload["implemented_count"] == 4
+    assert impl_payload["exporter_ready_count"] == 3
 
     # Forwarding to smelt.cli.main passes explicit DIFFUSION_RECIPES tuple
     recorded: dict[str, object] = {}
