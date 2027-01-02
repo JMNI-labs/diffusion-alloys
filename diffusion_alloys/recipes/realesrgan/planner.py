@@ -817,7 +817,7 @@ def build_realesrgan_prepared_artifacts(
         bind_media_output_bytes,
         expected_visual_output_bytes,
     )
-    from smelt.preparation.programs import InputIndexingKind
+    from smelt.preparation.programs import BarrierKind, InputIndexingKind
 
     from diffusion_alloys.recipes import REALESRGAN_X2PLUS_RECIPE
 
@@ -878,25 +878,24 @@ def build_realesrgan_prepared_artifacts(
     max_in_rgb8_bytes = max(
         p.input_width * p.input_height * geometry.in_channels for _, p in bucket_plans
     )
+    max_in_rgb_f32_bytes = max(
+        p.input_width * p.input_height * geometry.in_channels * 4 for _, p in bucket_plans
+    )
     max_out_rgb8_bytes = max(
         expected_visual_output_bytes(MediaPixelFormat.RGB8, b.width, b.height, 1)
         for b, _ in bucket_plans
     )
 
     # Flat 256 B-aligned STATE_ROWS layout (row 0 null + active_slots).
+    # Single active region: FP32 [H, W, 3] input frame written once by VISION ingest
+    # and consumed directly by DECODE conv_first + lanczos4_h (zero duplicate ingest).
     state_layout = build_diffusion_state_layout(
         (
             StateRegionSpec(
-                "input_rgb_ref",
-                max_in_rgb8_bytes,
-                "u8",
-                "Reference RGB8 input frame handed off from VISION ingest",
-            ),
-            StateRegionSpec(
-                "upscaler_params",
-                64,
+                "input_rgb_f32",
+                max_in_rgb_f32_bytes,
                 "fp32",
-                "Runtime upscaler scalars (lanczos_blend, H, W, H_u, W_u)",
+                "FP32 [H, W, 3] input frame written by VISION ingest and read by DECODE",
             ),
         ),
         max_active=active_slots,
@@ -936,10 +935,6 @@ def build_realesrgan_prepared_artifacts(
     bucket_tail_strips: list[list[tuple[int, int, int, int, int, int, int, int]]] = []
 
     for b_idx, (_bucket, ws_plan) in enumerate(bucket_plans):
-        _pack_param_slot(
-            (b_idx, "input_convert"),
-            struct.pack("<4I", ws_plan.input_width, ws_plan.input_height, 0, 0),
-        )
         _pack_param_slot(
             (b_idx, "conv_first"),
             struct.pack(
@@ -1282,7 +1277,8 @@ def build_realesrgan_prepared_artifacts(
 
     catalog = ProgramCatalog()
 
-    # 1. VISION ingest program (converts input RGB8/BGRA8/RGBA8 reference frame to FP32).
+    # 1. VISION ingest program: converts input RGB8/BGRA8/RGBA8 reference frame
+    # directly into STATE_ROWS (`state.input_rgb_f32`) for DECODE consumption.
     vis_rec = ProgramRecorder(
         ProgramSignature(
             name="realesrgan_vision_ingest",
@@ -1305,7 +1301,7 @@ def build_realesrgan_prepared_artifacts(
         bindings=(
             SymbolicArgBinding.buffer(0, image_tensor_alloc.id, 0, label="image_tensor"),
             SymbolicArgBinding.buffer(
-                1, scratch_alloc.id, max_plan.scratch_layout.in_rgb_offset, label="in_rgb"
+                1, cont_alloc.id, state_layout.row_bytes, label="state.input_rgb_f32"
             ),
             SymbolicArgBinding.buffer(
                 2,
@@ -1314,6 +1310,13 @@ def build_realesrgan_prepared_artifacts(
                 label="input_convert_params:vision",
             ),
         ),
+    )
+    vis_rec.record_state_access(
+        cont_alloc.id,
+        state_layout.row_bytes,
+        active_slots * state_layout.row_bytes,
+        state_layout.row_bytes,
+        StateAccessKind.WRITE,
     )
     catalog.add_program(vis_rec.finalize())
 
@@ -1324,9 +1327,9 @@ def build_realesrgan_prepared_artifacts(
             MediaPixelFormat.RGB8, bucket.width, bucket.height, 1
         )
         req_row_bytes = align_up(
-            ws_plan.input_width * ws_plan.input_height * geometry.in_channels,
+            ws_plan.input_width * ws_plan.input_height * geometry.in_channels * 4,
             STATE_ROW_ALIGN_BYTES,
-        ) + STATE_ROW_ALIGN_BYTES
+        )
         label = bucket.label or bucket.canonical_size
         media_buckets.append(
             MediaBucketSpec(
@@ -1412,34 +1415,17 @@ def build_realesrgan_prepared_artifacts(
 
         sc = ws_plan.scratch_layout
 
-        # Stage 0: Input RGB8/BGRA8/RGBA8 -> FP32 [H, W, 3]
-        dec_rec.dispatch(
-            GRAIN_WINO2D_LIBRARY,
-            GRAIN_KERNEL_INPUT_TO_RGB,
-            grid=(_div_ceil(ws_plan.input_width, 16), _div_ceil(ws_plan.input_height, 16), 1),
-            tg=(16, 16, 1),
-            bindings=(
-                SymbolicArgBinding.buffer(
-                    0, cont_alloc.id, state_layout.row_bytes, label="state.input_rgb_ref"
-                ),
-                SymbolicArgBinding.buffer(1, scratch_alloc.id, sc.in_rgb_offset, label="in_rgb"),
-                SymbolicArgBinding.buffer(
-                    2,
-                    wino_params_alloc.id,
-                    param_offsets[(b_idx, "input_convert")],
-                    label="input_convert_params",
-                ),
-            ),
-        )
-
         # Stage 1: reflect-pad(2) + pixel_unshuffle(2) + conv_first(12 -> 64)
+        # Reads FP32 [H, W, 3] directly from STATE_ROWS written by VISION ingest.
         dec_rec.dispatch(
             GRAIN_WINO2D_LIBRARY,
             GRAIN_KERNEL_CONV_FIRST,
             grid=(ws_plan.w_u, ws_plan.h_u, 1),
             tg=(64, 1, 1),
             bindings=(
-                SymbolicArgBinding.buffer(0, scratch_alloc.id, sc.in_rgb_offset, label="in_rgb"),
+                SymbolicArgBinding.buffer(
+                    0, cont_alloc.id, state_layout.row_bytes, label="state.input_rgb_f32"
+                ),
                 SymbolicArgBinding.buffer(
                     1,
                     weights_alloc.id,
@@ -1788,7 +1774,9 @@ def build_realesrgan_prepared_artifacts(
             grid=(_div_ceil(ws_plan.output_width, 16), _div_ceil(ws_plan.input_height, 16), 1),
             tg=(16, 16, 1),
             bindings=(
-                SymbolicArgBinding.buffer(0, scratch_alloc.id, sc.in_rgb_offset, label="in_rgb"),
+                SymbolicArgBinding.buffer(
+                    0, cont_alloc.id, state_layout.row_bytes, label="state.input_rgb_f32"
+                ),
                 SymbolicArgBinding.buffer(
                     1, scratch_alloc.id, sc.lanczos_tmp_offset, label="lanczos_tmp"
                 ),
@@ -1955,12 +1943,43 @@ def build_realesrgan_prepared_artifacts(
                 ),
             )
 
-            # 5c. Fused conv_last(64 -> 3) + vertical Lanczos4 blend -> RGB8 media_out [y0, y1)
+            # 5c. Stage 64 B GrainConv2dLastBlendParams template into mutable abi.scalars@128
+            # and patch its 4-byte `lanczos_blend` float (offsetof == 32) from runtime
+            # CORE_PARAMETER 0 (`abi.scalars@64`), then dispatch conv_last -> RGB8 [y0, y1).
+            dec_rec.buffer_copy(
+                SymbolicArgBinding.buffer(
+                    0, scalars_alloc.id, 128, label=f"conv_last_blend_params_live:s{s_idx}"
+                ),
+                SymbolicArgBinding.buffer(
+                    1,
+                    wino_params_alloc.id,
+                    param_offsets[(b_idx, "conv_last", s_idx)],
+                    label=f"conv_last_blend_params_tmpl:s{s_idx}",
+                ),
+                64,
+                barrier_before=BarrierKind.DEVICE_FLUSH,
+                label=f"copy_conv_last_params:s{s_idx}",
+            )
+            dec_rec.buffer_copy(
+                SymbolicArgBinding.buffer(
+                    0,
+                    scalars_alloc.id,
+                    128 + 32,
+                    label=f"conv_last_blend_params_live.lanczos_blend:s{s_idx}",
+                ),
+                SymbolicArgBinding.buffer(
+                    1, scalars_alloc.id, 64, label="core_param:lanczos_blend"
+                ),
+                4,
+                barrier_before=BarrierKind.DEVICE_FLUSH,
+                label=f"patch_lanczos_blend:s{s_idx}",
+            )
             last_op = dec_rec.dispatch(
                 GRAIN_WINO2D_LIBRARY,
                 GRAIN_KERNEL_CONV_LAST_BLEND,
                 grid=(_div_ceil(ws_plan.output_width, 16), _div_ceil(y1 - y0, 16), 1),
                 tg=(16, 16, 1),
+                barrier_before=BarrierKind.DEVICE_FLUSH,
                 bindings=(
                     SymbolicArgBinding.buffer(
                         0, scratch_alloc.id, sc.hr_strip_buf_offset, label="hr_strip_buf"
@@ -1983,9 +2002,9 @@ def build_realesrgan_prepared_artifacts(
                     SymbolicArgBinding.buffer(4, media_out_alloc.id, 0, label="media_out_rgb8"),
                     SymbolicArgBinding.buffer(
                         6,
-                        wino_params_alloc.id,
-                        param_offsets[(b_idx, "conv_last", s_idx)],
-                        label=f"conv_last_blend_params:s{s_idx}",
+                        scalars_alloc.id,
+                        128,
+                        label=f"conv_last_blend_params_live:s{s_idx}",
                     ),
                 ),
             )

@@ -25,7 +25,10 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
-from diffusion_alloys.components.safetensors_io import SafetensorsReader
+from diffusion_alloys.components.safetensors_io import (
+    SafetensorsReader,
+    sha256_file,
+)
 from diffusion_alloys.recipes._types import (
     INGOT_PAGE_ALIGN_BYTES,
     METAL4_STRIDE_ALIGN_BYTES,
@@ -41,8 +44,6 @@ from diffusion_alloys.recipes.realesrgan.planner import (
 REALESRGAN_SLAB_SCHEMA_VERSION: str = "superalloy.realesrgan_x2plus_slab.v1"
 REALESRGAN_SLAB_FILENAME: str = "realesrgan_x2plus_wino2d_f16.slab"
 REALESRGAN_MANIFEST_FILENAME: str = "manifest.json"
-
-_HASH_CHUNK_BYTES: int = 4 * 1024 * 1024
 
 # Exact Winograd F(2x2, 3x3) transform matrices (Lavin & Gray 2016) in FP64.
 WINOGRAD_G_FP64: NDArray[np.float64] = np.array(
@@ -75,19 +76,7 @@ WINOGRAD_AT_FP64: NDArray[np.float64] = np.array(
 
 # ---------------------------------------------------------------------------
 # Pure-NumPy bounds-checked safetensors reader (delegated to safetensors_io)
-# & SHA-256 helper
 # ---------------------------------------------------------------------------
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while True:
-            chunk = fh.read(_HASH_CHUNK_BYTES)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def read_safetensors_checked(
@@ -468,7 +457,7 @@ def export_realesrgan_x2plus(
         src_path,
         geometry=geometry,
     )
-    source_sha256 = _sha256_file(src_path)
+    source_sha256 = sha256_file(src_path)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     slab_path = out_dir / REALESRGAN_SLAB_FILENAME
