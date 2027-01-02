@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import struct
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -83,6 +86,28 @@ def test_precompute_qwen21_turbo_modulations_matches_fp64_reference() -> None:
     assert nout_s.shape == (3, 16)
     assert np.all(np.isfinite(mods))
     assert np.all(np.isfinite(nout_s))
+
+    # Independent FP64 reference matching QwenImage21TimestepProjEmbeddings + modulation + norm_out
+    def _silu(x: np.ndarray) -> np.ndarray:
+        return x / (1.0 + np.exp(-x))
+
+    half_d = 32 // 2
+    freqs = np.exp(-np.log(10000.0) * np.arange(half_d, dtype=np.float64) / float(half_d))
+    l1_64, l2_64 = l1.astype(np.float64), l2.astype(np.float64)
+    mod1_64, nout_64 = mod1.astype(np.float64), nout.astype(np.float64)
+    exp_mods = np.empty((len(sigmas) + 1, 4 * h), dtype=np.float64)
+    exp_nout = np.empty((len(sigmas), h), dtype=np.float64)
+    for idx, sigma in enumerate((*sigmas, 0.0)):
+        t_val = float(sigma) * 1000.0
+        args = t_val * freqs
+        sin_emb = np.concatenate([np.cos(args), np.sin(args)], axis=0)
+        temb = _silu(sin_emb @ l1_64.T) @ l2_64.T
+        exp_mods[idx] = _silu(temb) @ mod1_64.T
+        if idx < len(sigmas):
+            exp_nout[idx] = _silu(temb) @ nout_64.T
+
+    np.testing.assert_allclose(mods, exp_mods, rtol=1e-2, atol=1e-3)
+    np.testing.assert_allclose(nout_s, exp_nout, rtol=1e-2, atol=1e-3)
     # Distinct sigma timesteps produce distinct modulation rows
     assert not np.allclose(mods[0], mods[1])
     assert not np.allclose(nout_s[0], nout_s[1])
@@ -197,7 +222,8 @@ def test_qwen21_executable_ingot_multi_bucket_crucible_export(tmp_path: Path) ->
     )
 
     out_dir = tmp_path / "qwen21_multi_ingot"
-    with open("/tmp/m5pro_gpu.lock", "w", encoding="utf-8") as lf:
+    lock_path = Path(tempfile.gettempdir()) / f"diffusion_alloys_gpu_{os.getuid()}.lock"
+    with open(lock_path, "w", encoding="utf-8") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
         res = RuntimeCoreExporter(device=_Dev()).export(
             recipe_name="qwen_image_21_turbo",
@@ -223,3 +249,85 @@ def test_qwen21_executable_ingot_multi_bucket_crucible_export(tmp_path: Path) ->
     assert (out_dir / "model.safetensors").is_file()
     assert (out_dir / "deployments" / "apple10-tp1" / "rank-0" / "archive.safetensors").is_file()
     assert (out_dir / "deployments" / "apple10-tp1" / "rank-0" / "programs.safetensors").is_file()
+
+
+@pytest.mark.skipif(
+    _find_sibling_grain() is None or not _has_smelt_and_crucible(),
+    reason="requires sibling grain + smelt + superalloy_crucible",
+)
+def test_build_qwen21_w8a8_g128_arm_uses_group_major_scale_strides() -> None:
+    """Verify w8a8_g128 sets group-major scale_stride=M, group_size=128, and tg=(128,1,1)."""
+    grain_root = _find_sibling_grain()
+    assert grain_root is not None
+    tiny_model = Qwen21ModelConfig(
+        vocab_size=256,
+        text_hidden_size=128,
+        text_ffn_size=256,
+        text_num_layers=1,
+        text_num_q_heads=2,
+        text_num_kv_heads=1,
+        text_head_dim=64,
+        dit_hidden_size=128,
+        dit_ffn_size=256,
+        dit_num_layers=1,
+        dit_num_heads=2,
+        dit_head_dim=64,
+        latent_channels=8,
+        max_text_tokens=16,
+        vae_scale_factor=2,
+        vae=Qwen21VaeConfig(
+            decoder_base_dim=8,
+            z_dim=8,
+            out_channels=4,
+            dim_mult=(1, 2),
+            num_res_blocks=1,
+            temperal_upsample=(False,),
+            scale_factor_spatial=2,
+        ),
+    )
+    ecfg = ExecutableIngotBuildConfig(
+        model=tiny_model,
+        arm_name="w8a8_g128",
+        text_arm="bf16",
+        buckets=((32, 32),),
+        fuse_dit_pre_quant=False,
+        prefix_tokens=(1, 2, 3),
+        suffix_tokens=(4, 5),
+        drop_idx=1,
+        sigmas=(1.0,),
+    )
+    arts = build_qwen21_executable_artifacts(
+        grain_root=grain_root,
+        checkpoint_dir=None,
+        config=ecfg,
+    )
+    pipes = arts.program_bundle["pipelines"]
+    g128_prep_idx = next(i for i, p in enumerate(pipes) if p["fn_name"] == "fwht128_quant_int8_g128_bf16")
+    g128_gemm_idx = next(i for i, p in enumerate(pipes) if p["fn_name"] == "gemm_w8a8_int8_g128_sg_64x64_bf16")
+    assert pipes[g128_prep_idx]["req_threads_x"] == 128
+
+    den_prog = next(p for p in arts.program_bundle["programs"] if p["name"] == "qwen21_denoise_32x32")
+    params_blob = arts.weight_payloads["weights.static_params"]
+    s_img = (32 // 2) * (32 // 2)  # 256
+
+    prep_ops = [op for op in den_prog["ops"] if op.get("pipeline_idx") == g128_prep_idx]
+    gemm_ops = [op for op in den_prog["ops"] if op.get("pipeline_idx") == g128_gemm_idx]
+    assert len(prep_ops) == 4
+    assert len(gemm_ops) == 4
+
+    for op in prep_ops:
+        assert op["tg"] == [128, 1, 1]
+        assert op["grid"][1] == s_img
+        p_off = next(b["byte_offset"] for b in op["bindings"] if b["slot"] == 3)
+        m, k, _in_s, _out_s, sc_stride, grp_sz, _, _ = struct.unpack_from("<8I", params_blob, p_off)
+        assert m == s_img
+        assert sc_stride == s_img
+        assert grp_sz == 128
+        assert op["grid"][0] == ((k // 128) + 3) // 4
+
+    for op in gemm_ops:
+        p_off = next(b["byte_offset"] for b in op["bindings"] if b["slot"] == 5)
+        m, n, _k, _as, _bs, _cs, a_sc_stride, b_sc_stride = struct.unpack_from("<8I", params_blob, p_off)
+        assert m == s_img
+        assert (a_sc_stride & 0x7FFFFFFF) == s_img
+        assert b_sc_stride == n

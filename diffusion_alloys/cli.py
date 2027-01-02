@@ -238,8 +238,8 @@ def _run_export_ingot(argv: Sequence[str]) -> int:
 
     act_rms_by_site = None
     if parsed.act_rms is not None:
-        npz = np.load(Path(parsed.act_rms))
-        act_rms_by_site = {k: npz[k].astype(np.float64) for k in npz.files}
+        with np.load(Path(parsed.act_rms), allow_pickle=False) as npz:
+            act_rms_by_site = {k: npz[k].astype(np.float64) for k in npz.files}
 
     generated_pk_hex: str | None = None
     sk_hex = parsed.signing_key_hex

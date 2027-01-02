@@ -320,39 +320,50 @@ static_assert(sizeof(Qwen21SoftmaxParams) == 16, "Qwen21SoftmaxParams must be 16
         s3->mask_mode = GRAIN_DIT_ATTN_MASK_CAUSAL; s3->causal_prefix_len = prefix_len;
         s3->sm_scale = sm_scale; s3->_pad[0] = 0u; s3->_pad[1] = 0u; s3->_pad[2] = 0u;
 
+        const bool is_g128 = ((p.gemm_dn_flags & 1u) != 0u);
+        const uint dn_no_swizzle = p.gemm_dn_flags & 0x80000000u;
+
         // Slot 4: dit_prefix_prep_h_p
         auto* s4 = reinterpret_cast<device GrainActPrepParams*>(runtime_params + 4u * 64u);
         s4->M = prefix_len; s4->K = H; s4->in_stride = H; s4->out_stride = H;
-        s4->scale_stride = 1u; s4->group_size = 0u; s4->_pad0 = 0u; s4->_pad1 = 0u;
+        s4->scale_stride = is_g128 ? prefix_len : 1u;
+        s4->group_size = is_g128 ? 128u : 0u;
+        s4->_pad0 = 0u; s4->_pad1 = 0u;
 
         // Slot 5: dit_prefix_prep_ffn_p
         auto* s5 = reinterpret_cast<device GrainActPrepParams*>(runtime_params + 5u * 64u);
         s5->M = prefix_len; s5->K = FFN; s5->in_stride = FFN; s5->out_stride = FFN;
-        s5->scale_stride = 1u; s5->group_size = 0u; s5->_pad0 = 0u; s5->_pad1 = 0u;
+        s5->scale_stride = is_g128 ? prefix_len : 1u;
+        s5->group_size = is_g128 ? 128u : 0u;
+        s5->_pad0 = 0u; s5->_pad1 = 0u;
 
         // Slot 6: dit_prefix_gemm_qkv_p
         auto* s6 = reinterpret_cast<device GrainGemmParams*>(runtime_params + 6u * 64u);
         s6->M = prefix_len; s6->N = 3u * H; s6->K = H;
         s6->A_stride = H; s6->B_stride = H; s6->C_stride = 3u * H;
-        s6->A_scale_stride = 0u; s6->B_scale_stride = 0u;
+        s6->A_scale_stride = is_g128 ? prefix_len : 0u;
+        s6->B_scale_stride = is_g128 ? (3u * H) : 0u;
 
         // Slot 7: dit_prefix_gemm_out_p
         auto* s7 = reinterpret_cast<device GrainGemmParams*>(runtime_params + 7u * 64u);
         s7->M = prefix_len; s7->N = H; s7->K = H;
         s7->A_stride = H; s7->B_stride = H; s7->C_stride = H;
-        s7->A_scale_stride = 0u; s7->B_scale_stride = 0u;
+        s7->A_scale_stride = is_g128 ? prefix_len : 0u;
+        s7->B_scale_stride = is_g128 ? H : 0u;
 
         // Slot 8: dit_prefix_gemm_gu_p
         auto* s8 = reinterpret_cast<device GrainGemmParams*>(runtime_params + 8u * 64u);
         s8->M = prefix_len; s8->N = 2u * FFN; s8->K = H;
         s8->A_stride = H; s8->B_stride = H; s8->C_stride = 2u * FFN;
-        s8->A_scale_stride = 0u; s8->B_scale_stride = 0u;
+        s8->A_scale_stride = is_g128 ? prefix_len : 0u;
+        s8->B_scale_stride = is_g128 ? (2u * FFN) : 0u;
 
         // Slot 9: dit_prefix_gemm_dn_p
         auto* s9 = reinterpret_cast<device GrainGemmParams*>(runtime_params + 9u * 64u);
         s9->M = prefix_len; s9->N = H; s9->K = FFN;
         s9->A_stride = FFN; s9->B_stride = FFN; s9->C_stride = H;
-        s9->A_scale_stride = p.gemm_dn_flags; s9->B_scale_stride = 0u;
+        s9->A_scale_stride = (is_g128 ? prefix_len : 0u) | dn_no_swizzle;
+        s9->B_scale_stride = is_g128 ? H : 0u;
 
         // Slot 10: dit_prefix_swiglu_p
         auto* s10 = reinterpret_cast<device GrainSwigluParams*>(runtime_params + 10u * 64u);
@@ -960,7 +971,7 @@ _GRAIN_KERNEL_SPECS: tuple[tuple[str, tuple[tuple[str, int], ...]], ...] = (
             ("fwht128_smooth_quant_int8_per_row_bf16", 256),
             ("two_fwht128_signed_quant_int8_per_row_bf16", 256),
             ("two_fwht128_signed_smooth_quant_int8_per_row_bf16", 256),
-            ("fwht128_quant_int8_g128_bf16", 256),
+            ("fwht128_quant_int8_g128_bf16", 128),
             ("gemm_w8a8_int8_g128_sg_64x64_bf16", 128),
         ),
     ),
@@ -984,7 +995,6 @@ _GRAIN_KERNEL_SPECS: tuple[tuple[str, tuple[tuple[str, int], ...]], ...] = (
         "kernels/vae/vae_2d.metal",
         (
             ("vae_rmsnorm_silu_2d_bf16", 256),
-            ("vae_im2col_2d_bf16", 256),
             ("vae_upsample2x_2d_bf16", 256),
             ("vae_dup_up2x_2d_bf16", 256),
             ("vae_rgb8_pack_clamped_u8", 256),
@@ -1863,6 +1873,8 @@ def build_qwen21_executable_artifacts(
     zero_bias_off = ar_params.append(bytes(vdims[0] * 4))
 
     dn_flags = 0x80000000 if (arm in ("w8a8_rot", "w8a8_two_rot") and mcfg.dit_ffn_size >= 8192) else 0
+    is_g128_arm = arm == "w8a8_g128"
+    prep_dn_flags = dn_flags | (1 if is_g128_arm else 0)
 
     def _emit_te_linear(
         rec: _BundleProgramRecorder,
@@ -1992,8 +2004,8 @@ def build_qwen21_executable_artifacts(
         else:
             rec.dispatch(
                 "fwht128_quant_int8_g128_bf16",
-                (m_cap, 1, 1),
-                (256, 1, 1),
+                (_div_ceil(k_in // 128, 4), m_cap, 1),
+                (128, 1, 1),
                 (
                     (0, a_scratch.id, in_off),
                     (1, a_scratch.id, xq_off),
@@ -2070,7 +2082,7 @@ def build_qwen21_executable_artifacts(
                 ecfg.axes_dims_rope[1],
                 ecfg.axes_dims_rope[2],
                 QWEN21_NORM_EPS,
-                dn_flags,
+                prep_dn_flags,
             )
         )
         enc.dispatch(
@@ -2420,12 +2432,15 @@ def build_qwen21_executable_artifacts(
                 0,
             )
         )
-        p_img_prep_h = _p(_pack_u32_struct("<8I", s_img, mcfg.dit_hidden_size, mcfg.dit_hidden_size, mcfg.dit_hidden_size, 1, 0, 0, 0))
-        p_img_prep_ffn = _p(_pack_u32_struct("<8I", s_img, mcfg.dit_ffn_size, mcfg.dit_ffn_size, mcfg.dit_ffn_size, 1, 0, 0, 0))
-        p_img_qkv = _p(_pack_u32_struct("<8I", s_img, 3 * mcfg.dit_hidden_size, mcfg.dit_hidden_size, mcfg.dit_hidden_size, mcfg.dit_hidden_size, 3 * mcfg.dit_hidden_size, 0, 0))
-        p_img_out = _p(_pack_u32_struct("<8I", s_img, mcfg.dit_hidden_size, mcfg.dit_hidden_size, mcfg.dit_hidden_size, mcfg.dit_hidden_size, mcfg.dit_hidden_size, 0, 0))
-        p_img_gu = _p(_pack_u32_struct("<8I", s_img, 2 * mcfg.dit_ffn_size, mcfg.dit_hidden_size, mcfg.dit_hidden_size, mcfg.dit_hidden_size, 2 * mcfg.dit_ffn_size, 0, 0))
-        p_img_dn = _p(_pack_u32_struct("<8I", s_img, mcfg.dit_hidden_size, mcfg.dit_ffn_size, mcfg.dit_ffn_size, mcfg.dit_ffn_size, mcfg.dit_hidden_size, dn_flags, 0))
+        img_scale_stride = s_img if is_g128_arm else 1
+        img_group_size = 128 if is_g128_arm else 0
+        img_a_sc_stride = s_img if is_g128_arm else 0
+        p_img_prep_h = _p(_pack_u32_struct("<8I", s_img, mcfg.dit_hidden_size, mcfg.dit_hidden_size, mcfg.dit_hidden_size, img_scale_stride, img_group_size, 0, 0))
+        p_img_prep_ffn = _p(_pack_u32_struct("<8I", s_img, mcfg.dit_ffn_size, mcfg.dit_ffn_size, mcfg.dit_ffn_size, img_scale_stride, img_group_size, 0, 0))
+        p_img_qkv = _p(_pack_u32_struct("<8I", s_img, 3 * mcfg.dit_hidden_size, mcfg.dit_hidden_size, mcfg.dit_hidden_size, mcfg.dit_hidden_size, 3 * mcfg.dit_hidden_size, img_a_sc_stride, (3 * mcfg.dit_hidden_size) if is_g128_arm else 0))
+        p_img_out = _p(_pack_u32_struct("<8I", s_img, mcfg.dit_hidden_size, mcfg.dit_hidden_size, mcfg.dit_hidden_size, mcfg.dit_hidden_size, mcfg.dit_hidden_size, img_a_sc_stride, mcfg.dit_hidden_size if is_g128_arm else 0))
+        p_img_gu = _p(_pack_u32_struct("<8I", s_img, 2 * mcfg.dit_ffn_size, mcfg.dit_hidden_size, mcfg.dit_hidden_size, mcfg.dit_hidden_size, 2 * mcfg.dit_ffn_size, img_a_sc_stride, (2 * mcfg.dit_ffn_size) if is_g128_arm else 0))
+        p_img_dn = _p(_pack_u32_struct("<8I", s_img, mcfg.dit_hidden_size, mcfg.dit_ffn_size, mcfg.dit_ffn_size, mcfg.dit_ffn_size, mcfg.dit_hidden_size, img_a_sc_stride | dn_flags, mcfg.dit_hidden_size if is_g128_arm else 0))
         p_img_sw = _p(_pack_u32_struct("<8I", s_img, mcfg.dit_ffn_size, 2 * mcfg.dit_ffn_size, 2 * mcfg.dit_ffn_size, mcfg.dit_ffn_size, 1, 0, 0))
 
         cur_mod = _st("cur_mod")
