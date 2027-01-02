@@ -1120,6 +1120,23 @@ def build_realesrgan_prepared_artifacts(
         wino_gemm_tg = (128, 1, 1)
         wino_out_tg = (4, 32, 1)
         rdb_tiles = ws_plan.max_rdb_tiles
+        # Each RDB uses incremental channel-offset Winograd input transforms into
+        # `wino_v` (stride V_stride = nf + 4*gc = 192, via GrainWino2dInParams.c_v_offset):
+        #   conv1 transforms `rdb_in` (64ch) -> wino_v[0:64], writes x1 (32ch) -> rdb_x1
+        #   conv2 transforms `rdb_x1` (32ch) -> wino_v[64:96], writes x2 (32ch) -> rdb_x2
+        #   conv3 transforms `rdb_x2` (32ch) -> wino_v[96:128], writes x3 (32ch) -> rdb_x3
+        #   conv4 transforms `rdb_x3` (32ch) -> wino_v[128:160], writes x4 (32ch) -> rdb_x4
+        #   conv5 transforms `rdb_x4` (32ch) -> wino_v[160:192], writes rdb_out (64ch)
+        # All 4 intermediate 32-channel tensors occupy distinct, contiguous, 128 B-aligned
+        # slices inside `rdb_dense_buf` (zero copy/concat dispatches, zero unwritten reads).
+        rdb_slice32_bytes = align_up(
+            ws_plan.max_rdb_rows * ws_plan.w_u * geometry.num_grow_ch * 2,
+            METAL4_STRIDE_ALIGN_BYTES,
+        )
+        rdb_slices: tuple[tuple[int, str], ...] = tuple(
+            (sc.rdb_dense_buf_offset + k * rdb_slice32_bytes, f"rdb_x{k + 1}")
+            for k in range(4)
+        )
 
         rrdb_in: tuple[int, str] = (sc.feat_rrdb_offset, "feat_rrdb")
         buf1: tuple[int, str] = (sc.feat_rdb_a_offset, "feat_rdb_a")
@@ -1136,20 +1153,29 @@ def build_realesrgan_prepared_artifacts(
             for rdb, rdb_in, rdb_out, rdb_res2 in rdb_schedule:
                 for conv_idx, (cin, cout) in enumerate(geometry.rdb_channel_pairs):
                     prefix = f"body.{blk}.rdb{rdb}.conv{conv_idx + 1}"
-                    src_off, src_label = (
-                        rdb_in if conv_idx == 0 else (sc.rdb_dense_buf_offset, "rdb_dense_buf")
-                    )
+                    if conv_idx == 0:
+                        src_off, src_label = rdb_in
+                        wino_in_ch = geometry.num_feat  # 64
+                        v_ch_start = 0
+                    else:
+                        src_off, src_label = rdb_slices[conv_idx - 1]
+                        wino_in_ch = geometry.num_grow_ch  # 32 (incremental append)
+                        v_ch_start = cin - geometry.num_grow_ch
+                    v_ch_end = v_ch_start + wino_in_ch
                     dec_rec.dispatch(
                         GRAIN_WINO2D_LIBRARY,
                         GRAIN_KERNEL_WINO_IN,
-                        grid=(_div_ceil(cin, 32), _div_ceil(rdb_tiles, 32), 1),
+                        grid=(_div_ceil(wino_in_ch, 32), _div_ceil(rdb_tiles, 32), 1),
                         tg=wino_in_tg,
                         bindings=(
                             SymbolicArgBinding.buffer(
                                 0, scratch_alloc.id, src_off, label=src_label
                             ),
                             SymbolicArgBinding.buffer(
-                                1, scratch_alloc.id, sc.v_buf_offset, label="wino_v"
+                                1,
+                                scratch_alloc.id,
+                                sc.v_buf_offset,
+                                label=f"wino_v[{v_ch_start}:{v_ch_end}]",
                             ),
                             SymbolicArgBinding.buffer(
                                 2, scalars_alloc.id, 256, label="wino_in_params"
@@ -1169,7 +1195,7 @@ def build_realesrgan_prepared_artifacts(
                         tg=wino_gemm_tg,
                         bindings=(
                             SymbolicArgBinding.buffer(
-                                0, scratch_alloc.id, sc.v_buf_offset, label="wino_v"
+                                0, scratch_alloc.id, sc.v_buf_offset, label=f"wino_v[0:{cin}]"
                             ),
                             SymbolicArgBinding.buffer(
                                 1,
@@ -1214,7 +1240,7 @@ def build_realesrgan_prepared_artifacts(
                             )
                         dst_off, dst_label = rdb_out
                     else:
-                        dst_off, dst_label = sc.rdb_dense_buf_offset, "rdb_dense_buf"
+                        dst_off, dst_label = rdb_slices[conv_idx]
                     out_bindings.append(
                         SymbolicArgBinding.buffer(4, scratch_alloc.id, dst_off, label=dst_label)
                     )

@@ -678,8 +678,14 @@ def test_realesrgan_slab_layout_exporter_and_contract_v4_exact_offset_parity(
         # All 702 tensors (349 wino_u + conv_first/last weights + 351 biases) bound exactly once
         assert set(bound_weights.keys()) == {e.name for e in slab_layout.entries}
 
-        # Verify Winograd input-transform grid_x covers full Cin (conv1..5: 64,96,128,160,192 -> 2,3,4,5,6)
-        expected_grid_x = [(cin + 31) // 32 for _prefix, cin, _cout in expected_wino_layers]
+        # Verify incremental Winograd input-transform grid_x:
+        # RDB conv1 transforms rdb_in (64ch -> grid_x=2); conv2..conv5 incrementally transform
+        # the preceding 32ch slice rdb_x1..rdb_x4 into wino_v[c_v_offset..] (grid_x=1);
+        # tail layers transform 64ch -> grid_x=2.
+        expected_grid_x = [
+            2 if (prefix.endswith(".conv1") or not prefix.startswith("body.")) else 1
+            for prefix, _cin, _cout in expected_wino_layers
+        ]
         assert wino_in_grid_x == expected_grid_x
 
 
@@ -734,16 +740,58 @@ def test_realesrgan_decode_scratch_offsets_distinct_and_non_overlapping() -> Non
                 prog.signature.kind == ProgramKind.DIFFUSION_DECODE
                 and op.entry_point == "grain_wino2d_in_f16"
                 and plan is not None
-                and scratch_bindings[0].label == "rdb_dense_buf"
+                and scratch_bindings[0].label.startswith("rdb_x")
             ):
                 src_b = scratch_bindings[0]
                 reg = regions_by_name["rdb_dense_buf"]
                 cin_bound = op.grid[0] * 32
                 required_span = plan.max_rdb_rows * plan.w_u * cin_bound * 2
-                assert src_b.byte_offset == reg.byte_offset
+                assert src_b.byte_offset >= reg.byte_offset
+                assert src_b.byte_offset % METAL4_STRIDE_ALIGN_BYTES == 0
                 assert src_b.byte_offset + required_span <= reg.byte_offset + reg.byte_length
                 checked_rdb_wino_in += 1
             checked_dispatches += 1
+
+    # Verify exact dense-concat producer->consumer slice chain for an RDB (all 5 convs):
+    # conv1..conv4 write 4 distinct contiguous 128 B-aligned 32ch slices (rdb_x1..rdb_x4)
+    # inside rdb_dense_buf, conv2..conv5 read the exact preceding slice, and incremental
+    # wino_in appends cover wino_v[0:64], [64:96], [96:128], [128:160], [160:192].
+    first_dec = next(
+        p for p in artifacts.catalog.programs if p.signature.kind == ProgramKind.DIFFUSION_DECODE
+    )
+    first_plan = bucket_plans[0]
+    slice32_aligned = (
+        (first_plan.max_rdb_rows * first_plan.w_u * 32 * 2 + METAL4_STRIDE_ALIGN_BYTES - 1)
+        // METAL4_STRIDE_ALIGN_BYTES
+        * METAL4_STRIDE_ALIGN_BYTES
+    )
+    # Op 0: input_to_rgb, Op 1: first_unshuffle, Ops 2..16: body.0.rdb1 conv1..conv5 (3 ops each)
+    rdb1_ops = first_dec.ops[2 : 2 + 5 * 3]
+    written_slices: list[int] = []
+    read_slices: list[int] = []
+    v_labels: list[str] = []
+    for c in range(5):
+        op_in, _op_gm, op_out = rdb1_ops[3 * c : 3 * c + 3]
+        assert op_in.entry_point == "grain_wino2d_in_f16"
+        assert op_out.entry_point == "grain_wino2d_out_f16"
+        v_labels.append(op_in.bindings[1].label)
+        if c > 0:
+            read_slices.append(op_in.bindings[0].byte_offset)
+        if c < 4:
+            dst_b = [b for b in op_out.bindings if b.allocation_id == scratch_alloc.id][-1]
+            written_slices.append(dst_b.byte_offset)
+    assert len(set(written_slices)) == 4
+    assert written_slices == [
+        first_plan.scratch_layout.rdb_dense_buf_offset + k * slice32_aligned for k in range(4)
+    ]
+    assert read_slices == written_slices
+    assert v_labels == [
+        "wino_v[0:64]",
+        "wino_v[64:96]",
+        "wino_v[96:128]",
+        "wino_v[128:160]",
+        "wino_v[160:192]",
+    ]
 
     # 1 VISION dispatch + 3 buckets * (1 + 1 + 349*3 + 1 + 1 = 1051) DECODE dispatches = 3154
     assert checked_dispatches == 1 + 3 * 1051
