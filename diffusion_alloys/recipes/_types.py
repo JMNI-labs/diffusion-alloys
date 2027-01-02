@@ -10,8 +10,10 @@ attributes (``name``, ``canonical_model_id``, ``status``, ``is_implemented``,
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Any
 
 from diffusion_alloys.components.compact import (
     CODEC_RAW,
@@ -275,6 +277,9 @@ class DiffusionRecipeDeclaration:
     supports_multi_ref: bool = False
     implemented_module: str | None = None
     notes: str = ""
+    build_prepared_artifacts: Callable[..., Any] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if not self.name or not self.name.strip():

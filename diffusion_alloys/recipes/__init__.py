@@ -26,6 +26,9 @@ from diffusion_alloys.recipes._types import (
     IterationBoundsSpec,
     ResolutionBucket,
 )
+from diffusion_alloys.recipes.realesrgan.planner import (
+    build_realesrgan_prepared_artifacts,
+)
 
 _STANDARD_IMAGE_BUCKETS: tuple[ResolutionBucket, ...] = (
     ResolutionBucket(1024, 1024, label="1:1"),
@@ -34,6 +37,12 @@ _STANDARD_IMAGE_BUCKETS: tuple[ResolutionBucket, ...] = (
     ResolutionBucket(1344, 768, label="7:4-landscape"),
     ResolutionBucket(768, 1344, label="4:7-portrait"),
     ResolutionBucket(512, 512, label="1:1-preview"),
+)
+
+_UPSCALER_2X_BUCKETS: tuple[ResolutionBucket, ...] = (
+    ResolutionBucket(1920, 1080, label="540p-to-1080p"),
+    ResolutionBucket(2560, 1440, label="720p-to-1440p"),
+    ResolutionBucket(3840, 2160, label="1080p-to-4k"),
 )
 
 _AUDIO_VIDEO_BUCKETS: tuple[ResolutionBucket, ...] = (
@@ -717,11 +726,67 @@ MAGI2_RECIPE = DiffusionRecipeDeclaration(
 )
 
 
+REALESRGAN_X2PLUS_RECIPE = DiffusionRecipeDeclaration(
+    name="realesrgan_x2plus",
+    rung=1,
+    stage="rung-1",
+    milestone="R1",
+    status=DiffusionRecipeStatus.EXPORTER_READY,
+    modality=DiffusionModality.IMAGE,
+    canonical_model_id="xinntao/Real-ESRGAN",
+    pipeline_classes=("RealEsrganX2PlusPipeline",),
+    dit_architecture="RRDBNet-23 (scale=2, num_feat=64, num_grow_ch=32, 23 RRDB blocks)",
+    text_encoder="none",
+    vae_architecture="pixel_unshuffle(2) + 2x upsample + opt-in separable Lanczos4 blend (default=0.0)",
+    iteration_bounds=IterationBoundsSpec(
+        default_steps=1,
+        min_steps=1,
+        max_steps=1,
+        default_guidance_scale=1.0,
+        min_guidance_scale=1.0,
+        max_guidance_scale=1.0,
+        default_shift=1.0,
+        supports_cfg=False,
+        source="xinntao/Real-ESRGAN RealESRGAN_x2plus (single-pass 2x RRDBNet spatial upscaler)",
+    ),
+    resolution_buckets=_UPSCALER_2X_BUCKETS,
+    quant_arms=(
+        DiffusionQuantArm(
+            name="wino2d_f16",
+            description="FP16 2x spatial upscaler with FP32 biases and opt-in separable Lanczos4 detail blend (default off)",
+            dit_precision="wino2d_f16",
+            text_encoder_precision="none",
+            vae_precision="fp16",
+            weight_group_size=None,
+            weight_bits_per_param=16.0,
+            scale_dtype=None,
+            compact_mode=CompactMode.OFF,
+        ),
+    ),
+    compact_profile=CompactProfile(
+        mode=CompactMode.OFF,
+        dit_codec=CODEC_RAW,
+        text_encoder_codec=CODEC_RAW,
+        vae_codec=CODEC_RAW,
+        scale_codec=None,
+        nibble_codec=CODEC_RAW,
+        notes="Uncompressed FP16 weights with FP32 biases.",
+    ),
+    implemented_module="diffusion_alloys.recipes.realesrgan",
+    notes=(
+        "Single-pass 2x spatial upscaler (RRDBNet, 23 RRDBs, scale=2, "
+        "opt-in Lanczos4 blend default 0.0; supports image and per-frame video upscaling)."
+    ),
+    build_prepared_artifacts=build_realesrgan_prepared_artifacts,
+)
+
+
 DIFFUSION_RECIPES: tuple[DiffusionRecipeDeclaration, ...] = (
     Z_IMAGE_TURBO_RECIPE,
     QWEN_IMAGE_21_TURBO_RECIPE,
     QWEN_IMAGE_21_RECIPE,
     QWEN_IMAGE_EDIT_RECIPE,
+    REALESRGAN_X2PLUS_RECIPE,
     MINIMAX_H3_IMAGE_RECIPE,
     FLUX2_KLEIN_RECIPE,
     FLUX2_DEV_RECIPE,
@@ -803,6 +868,7 @@ __all__ = [
     "QWEN_IMAGE_21_RECIPE",
     "QWEN_IMAGE_21_TURBO_RECIPE",
     "QWEN_IMAGE_EDIT_RECIPE",
+    "REALESRGAN_X2PLUS_RECIPE",
     "ResolutionBucket",
     "SPEC_ONLY_RECIPES",
     "VERIFIED_RECIPES",
