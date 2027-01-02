@@ -136,6 +136,7 @@ def _run_export_ingot(argv: Sequence[str]) -> int:
 
     import numpy as np
 
+    from diffusion_alloys.banner import print_export_banner
     from diffusion_alloys.components.compact import CompactMode
     from diffusion_alloys.components.resolutions import parse_resolution
     from diffusion_alloys.recipes.qwen_image_21_exporter import Qwen21ModelConfig
@@ -276,6 +277,16 @@ def _run_export_ingot(argv: Sequence[str]) -> int:
         max_vision_patches=int(parsed.max_vision_patches),
     )
     out_dir = Path(parsed.output)
+    print_export_banner(
+        detail_line_1=(
+            f"Exporting {parsed.recipe} · arm={parsed.arm} · "
+            f"text={parsed.text_arm} · compact={parsed.compact}"
+        ),
+        detail_line_2=(
+            f"Buckets: {','.join(f'{w}x{h}' for w, h in bucket_pairs)} · "
+            f"edit={'on' if not parsed.no_editing else 'off'} -> {out_dir}"
+        ),
+    )
     exporter = RuntimeCoreExporter(device=_Apple10Profile())
     res = exporter.export(
         recipe_name=parsed.recipe,

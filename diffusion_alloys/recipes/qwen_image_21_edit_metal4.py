@@ -141,10 +141,11 @@ static_assert(sizeof(Qwen21VaeEncLevelParams) == 48, "Qwen21VaeEncLevelParams mu
 struct Qwen21Ti2iPrepParams {
     uint32_t max_vlm_toks;
     uint32_t max_prefix_toks;
-    uint32_t prefix_tok_cnt;   // 17 (14 sys + 3 user\n)
-    uint32_t img_tag_cnt;      // 5 (<image1><|vision_start|>)
-    uint32_t suffix_tok_cnt;   // 5 (<|im_end|>\n<|im_start|>assistant\n)
-    uint32_t drop_idx;         // 14
+    uint32_t max_txt_toks;        // s_txt (caps txt_dit_len & len_after <= s_txt)
+    uint32_t prefix_tok_cnt;      // 17 (14 sys + 3 user\n)
+    uint32_t img_tag_cnt;         // 5 (<image1><|vision_start|>)
+    uint32_t suffix_tok_cnt;      // 5 (<|im_end|>\n<|im_start|>assistant\n)
+    uint32_t drop_idx;            // 14
     uint32_t lat_h;
     uint32_t lat_w;
     uint32_t text_H;
@@ -163,8 +164,11 @@ struct Qwen21Ti2iPrepParams {
     uint32_t gemm_dn_flags;
     uint32_t max_patches;
     uint32_t latent_channels;
+    int32_t  image_pad_token_id;  // QWEN21_IMAGE_PAD_TOKEN_ID (151655)
+    int32_t  vision_end_token_id; // QWEN21_VISION_END_TOKEN_ID (151653)
+    uint32_t _pad0;
 };
-static_assert(sizeof(Qwen21Ti2iPrepParams) == 96, "Qwen21Ti2iPrepParams must be 96 bytes");
+static_assert(sizeof(Qwen21Ti2iPrepParams) == 112, "Qwen21Ti2iPrepParams must be 112 bytes");
 
 struct Qwen21MropeParams {
     uint32_t max_rows;
@@ -992,9 +996,11 @@ static_assert(sizeof(Qwen21EditFusedAdaLnParams) == 16, "Qwen21EditFusedAdaLnPar
     const uint fixed_vlm = pre_vis + V + vis_end_cnt + p.suffix_tok_cnt;
     const uint max_user_vlm = (p.max_vlm_toks > fixed_vlm) ? (p.max_vlm_toks - fixed_vlm) : 0u;
     const uint len_before = (pre_vis > p.drop_idx) ? (pre_vis - p.drop_idx) : 0u;
-    const uint fixed_dit = len_before + S_ref + vis_end_cnt + p.suffix_tok_cnt;
+    const uint fixed_txt = len_before + vis_end_cnt + p.suffix_tok_cnt;
+    const uint max_user_txt = (p.max_txt_toks > fixed_txt) ? (p.max_txt_toks - fixed_txt) : 0u;
+    const uint fixed_dit = fixed_txt + S_ref;
     const uint max_user_dit = (p.max_prefix_toks > fixed_dit) ? (p.max_prefix_toks - fixed_dit) : 0u;
-    const uint user_len = min(query_len_buf[0], min(max_user_vlm, max_user_dit));
+    const uint user_len = min(query_len_buf[0], min(max_user_txt, min(max_user_vlm, max_user_dit)));
 
     const uint vlm_len = pre_vis + V + vis_end_cnt + user_len + p.suffix_tok_cnt;
     const uint len_after = vis_end_cnt + user_len + p.suffix_tok_cnt;
@@ -1014,7 +1020,7 @@ static_assert(sizeof(Qwen21EditFusedAdaLnParams) == 16, "Qwen21EditFusedAdaLnPar
             tok = img_tag_toks[i - p.prefix_tok_cnt];
             pt = ph = pw = int32_t(i);
         } else if (is_edit && i < pre_vis + V) {
-            tok = 151655; // <|image_pad|>
+            tok = p.image_pad_token_id;
             const uint v_idx = i - pre_vis;
             const uint r = v_idx / wm;
             const uint c = v_idx - r * wm;
@@ -1022,7 +1028,7 @@ static_assert(sizeof(Qwen21EditFusedAdaLnParams) == 16, "Qwen21EditFusedAdaLnPar
             ph = int32_t(pre_vis + r);
             pw = int32_t(pre_vis + c);
         } else if (is_edit && i == pre_vis + V) {
-            tok = 151653; // <|vision_end|>
+            tok = p.vision_end_token_id;
             pt = ph = pw = int32_t(next_mrope);
         } else if (i < pre_vis + V + vis_end_cnt + user_len) {
             const uint u = i - (pre_vis + V + vis_end_cnt);

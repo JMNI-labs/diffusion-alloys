@@ -79,6 +79,7 @@ from diffusion_alloys.recipes.qwen_image_21_edit_metal4 import (
     QWEN21_IMAGE1_TAG_TOKEN_IDS,
     QWEN21_IMAGE_PAD_TOKEN_ID,
     QWEN21_MROPE_SECTIONS,
+    QWEN21_VISION_END_TOKEN_ID,
     compute_vision_scratch_layout,
     pack_qwen21_vae_encoder_arena,
     pack_qwen3vl_vit_arena,
@@ -2287,9 +2288,10 @@ def build_qwen21_executable_artifacts(
             assert a_grid_thw is not None
             p_prep_ti2i = _p(
                 struct.pack(
-                    "<20If3I",
+                    "<21If3I2iI",
                     s_vlm,
                     s_prefix,
+                    s_txt,
                     len(ecfg.prefix_tokens),
                     len(QWEN21_IMAGE1_TAG_TOKEN_IDS),
                     len(ecfg.suffix_tokens),
@@ -2312,6 +2314,9 @@ def build_qwen21_executable_artifacts(
                     prep_dn_flags,
                     max_patches,
                     mcfg.latent_channels,
+                    QWEN21_IMAGE_PAD_TOKEN_ID,
+                    QWEN21_VISION_END_TOKEN_ID,
+                    0,
                 )
             )
             enc.dispatch(

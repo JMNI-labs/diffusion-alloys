@@ -25,26 +25,34 @@ from diffusion_alloys.components.vit_qwen3vl import (
 def test_vae_avg_down3d_matches_explicit_5d_formula() -> None:
     rng = np.random.default_rng(7)
     for c_in, c_out, ft, fs in [
-        (96, 96, 1, 2),
-        (96, 192, 2, 2),
-        (192, 384, 2, 2),
-        (768, 768, 1, 1),
+        (4, 4, 1, 2),
+        (4, 8, 2, 2),
+        (8, 16, 2, 2),
+        (8, 8, 1, 1),
     ]:
         x = rng.standard_normal((1, c_in, 8, 8))
         got = vae_avg_down3d_2d_fp64(x, out_channels=c_out, factor_t=ft, factor_s=fs)
 
-        # Explicit 5D QwenImage21AvgDown3D math from diffusers
-        x5 = x[:, :, None, :, :]  # [B, C, T=1, H, W]
+        # Independent pure-loop reference (explicit causal T-pad + channel-space-time group mean)
         pad_t = (ft - 1 % ft) % ft
-        if pad_t > 0:
-            x5 = np.pad(x5, ((0, 0), (0, 0), (pad_t, 0), (0, 0), (0, 0)), mode="constant")
-        b, c, t, h, w = x5.shape
-        x5 = x5.reshape(b, c, t // ft, ft, h // fs, fs, w // fs, fs)
-        x5 = np.transpose(x5, (0, 1, 3, 5, 7, 2, 4, 6))
-        factor = ft * fs * fs
-        group_size = (c * factor) // c_out
-        x5 = x5.reshape(b, c_out, group_size, t // ft, h // fs, w // fs)
-        expected = np.mean(x5, axis=2)[:, :, 0, :, :]
+        t_padded = 1 + pad_t
+        x5 = np.zeros((1, c_in, t_padded, 8, 8), dtype=np.float64)
+        x5[:, :, pad_t, :, :] = x  # causal left zero-pad along T
+        h_out = 8 // fs
+        w_out = 8 // fs
+        group_size = (c_in * ft * fs * fs) // c_out
+        expected = np.zeros((1, c_out, h_out, w_out), dtype=np.float64)
+        for oh in range(h_out):
+            for ow in range(w_out):
+                flat_vals: list[float] = []
+                for ci in range(c_in):
+                    for dt in range(ft):
+                        for dh in range(fs):
+                            for dw in range(fs):
+                                flat_vals.append(float(x5[0, ci, dt, oh * fs + dh, ow * fs + dw]))
+                for co in range(c_out):
+                    grp = flat_vals[co * group_size : (co + 1) * group_size]
+                    expected[0, co, oh, ow] = sum(grp) / float(group_size)
 
         np.testing.assert_allclose(got, expected, rtol=1e-12, atol=1e-12)
         if ft == 2 and c_out == 2 * c_in:
@@ -195,3 +203,20 @@ def test_qwen3vl_vit_and_unpatch_and_mrope() -> None:
     y_mrope = apply_qwen3vl_mrope_interleaved_fp64(x_q, pos_ti2i)
     assert y_mrope.shape == x_q.shape
     assert np.all(np.isfinite(y_mrope))
+
+    # Independent T2I equivalence check: when t == h == w == p, interleaved 3D M-RoPE
+    # must equal standard 1D half-split RoPE to FP64 machine precision.
+    s_t2i = 9
+    pos_1d = np.arange(s_t2i, dtype=np.int64)
+    pos_3d_eq = np.stack([pos_1d, pos_1d, pos_1d], axis=-1)
+    x_t2i = rng.standard_normal((s_t2i, 2, 128))
+    got_t2i = apply_qwen3vl_mrope_interleaved_fp64(x_t2i, pos_3d_eq, rope_theta=1_000_000.0)
+    inv_freq = 1.0 / (1_000_000.0 ** (np.arange(0, 128, 2, dtype=np.float64) / 128.0))
+    angles = pos_1d[:, None] * inv_freq[None, :]
+    c1 = np.cos(angles)[:, None, :]
+    s1 = np.sin(angles)[:, None, :]
+    exp_t2i = np.concatenate(
+        [x_t2i[..., :64] * c1 - x_t2i[..., 64:] * s1, x_t2i[..., :64] * s1 + x_t2i[..., 64:] * c1],
+        axis=-1,
+    )
+    np.testing.assert_allclose(got_t2i, exp_t2i, rtol=1e-12, atol=1e-12)
