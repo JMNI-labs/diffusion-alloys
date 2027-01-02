@@ -140,8 +140,8 @@ def build_qwen21_state_layout(
     lat_elems = max_latent_tokens * cfg.latent_channels
     prefix_kv_bytes = cfg.dit_num_layers * cfg.max_text_tokens * cfg.dit_hidden_size * 2
     txt_proj_bytes = cfg.max_text_tokens * cfg.dit_hidden_size * 2
-    # (num_steps + 1) modulation tables x 4 x H BF16 (steps 0..N-1 + t=0 prefix modulation)
-    mod_table_bytes = (num_steps + 1) * 4 * cfg.dit_hidden_size * 2
+    # Active step [scale1, gate1, scale2, gate2, norm_out_scale] + (num_steps + 1) tables
+    mod_table_bytes = max(5, (num_steps + 1) * 4) * cfg.dit_hidden_size * 2
     regions = (
         StateRegionSpec("latent_f32", lat_elems * 4, "fp32", "FP32 flow-matching latent accumulator"),
         StateRegionSpec("latent_bf16", lat_elems * 2, "bf16", "BF16 latent mirror for DiT img_in"),
@@ -215,8 +215,8 @@ def _precompute_turbo_adaln_tables(
     modulation_1: NDArray[np.floating],
     norm_out_linear: NDArray[np.floating],
     sigmas: Sequence[float] = QWEN21_TURBO_SAMPLE_SIGMAS,
-) -> tuple[bytes, bytes]:
-    """FP64 precomputation of ``prefix_mod_t0_bf16`` [4*H] and ``norm_out_scales_bf16`` [N, H]."""
+) -> tuple[bytes, bytes, bytes]:
+    """FP64 precomputation of ``step_mods_bf16`` [N, 4*H], ``prefix_mod_t0_bf16`` [4*H], and ``norm_out_scales_bf16`` [N, H]."""
     ts = np.array([*sigmas, 0.0], dtype=np.float64) * 1000.0
     half = linear_1.shape[1] // 2
     freqs = np.exp(-math.log(10000.0) * np.arange(0, half, dtype=np.float64) / float(half))
@@ -226,9 +226,11 @@ def _precompute_turbo_adaln_tables(
     h1 = h1 / (1.0 + np.exp(-h1))
     temb = h1 @ np.asarray(linear_2, dtype=np.float64).T
     temb_silu = temb / (1.0 + np.exp(-temb))
-    prefix_mod_t0 = temb_silu[-1] @ np.asarray(modulation_1, dtype=np.float64).T  # [4*H]
+    all_mods = temb_silu @ np.asarray(modulation_1, dtype=np.float64).T  # [N+1, 4*H]
+    step_mods = all_mods[:-1]  # [N, 4*H]
+    prefix_mod_t0 = all_mods[-1]  # [4*H]
     norm_out_scales = temb_silu[:-1] @ np.asarray(norm_out_linear, dtype=np.float64).T  # [N, H]
-    return f32_to_bf16_bytes(prefix_mod_t0), f32_to_bf16_bytes(norm_out_scales)
+    return f32_to_bf16_bytes(step_mods), f32_to_bf16_bytes(prefix_mod_t0), f32_to_bf16_bytes(norm_out_scales)
 
 
 def build_qwen21_dit_weight_layout(
@@ -276,6 +278,7 @@ def build_qwen21_dit_weight_layout(
     for w, hh in bucket_pairs:
         s_img = (w // cfg.vae_scale_factor) * (hh // cfg.vae_scale_factor)
         _alloc(f"pos_ids_{w}x{hh}_i32", s_img * 3 * 4)
+    _alloc("step_mods_bf16", num_steps * 4 * h * 2)
     _alloc("prefix_mod_t0_bf16", 4 * h * 2)
     _alloc("norm_out_scales_bf16", num_steps * h * 2)
     _alloc("zero_shift_bf16", h * 2)
@@ -1161,10 +1164,12 @@ def record_qwen21_denoise_program(
     layer_kv_bytes = s_txt * h * 2
 
     # Distinct per-role AdaLN modulation offsets inside STATE_ROWS.mod_tables_bf16
+    # Populated per step at the top of DIFFUSION_DENOISE via dit_select_step_mod_bf16.
     scale1_off = mod_off + 0 * h * 2
     gate1_off = mod_off + 1 * h * 2
     scale2_off = mod_off + 2 * h * 2
     gate2_off = mod_off + 3 * h * 2
+    norm_out_scale_off = mod_off + 4 * h * 2
 
     zero_shift_off = dit_weight_offsets["zero_shift_bf16"]
     ones_gamma_off = dit_weight_offsets["ones_gamma_bf16"]
@@ -1178,6 +1183,27 @@ def record_qwen21_denoise_program(
         off = param_cursor
         param_cursor += align_up(sz, 64)
         return off
+
+    # 0. Select active step's [scale1, gate1, scale2, gate2, norm_out_scale] via DIFFUSION_STEP_INDEX
+    recorder.dispatch(
+        "dit_select_step_mod_bf16",
+        "dit_select_step_mod_bf16",
+        grid=(_div_ceil(5 * h, 256), 1, 1),
+        tg=(256, 1, 1),
+        bindings=(
+            SymbolicArgBinding.buffer(0, scalars_alloc_id, 0, label="step_idx"),
+            SymbolicArgBinding.buffer(
+                1, dit_weights_alloc_id, dit_weight_offsets["step_mods_bf16"], label="step_mods_bf16"
+            ),
+            SymbolicArgBinding.buffer(
+                2, dit_weights_alloc_id, dit_weight_offsets["norm_out_scales_bf16"], label="norm_out_scales_bf16"
+            ),
+            SymbolicArgBinding.buffer(3, state_alloc_id, mod_off, label="state.active_step_mod"),
+            SymbolicArgBinding.buffer(4, params_alloc_id, _p(16), label="select_mod_p"),
+        ),
+        barrier_before=BarrierKind.NONE,
+        label="dit.select_step_mod",
+    )
 
     # 1. img_in projection (always lossless BF16)
     recorder.dispatch(
@@ -1193,7 +1219,7 @@ def record_qwen21_denoise_program(
             SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_hid, label="hidden"),
             SymbolicArgBinding.buffer(3, params_alloc_id, _p(64), label="img_in_p"),
         ),
-        barrier_before=BarrierKind.NONE,
+        barrier_before=BarrierKind.DEVICE_FLUSH,
         label="dit.img_in",
     )
 
@@ -1443,9 +1469,7 @@ def record_qwen21_denoise_program(
             SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_hid, label="img_hidden"),
             SymbolicArgBinding.buffer(1, dit_weights_alloc_id, ones_gamma_off, label="ones_gamma"),
             SymbolicArgBinding.buffer(2, dit_weights_alloc_id, zero_shift_off, label="zero_shift"),
-            SymbolicArgBinding.buffer(
-                3, dit_weights_alloc_id, dit_weight_offsets["norm_out_scales_bf16"], label="norm_out_scale"
-            ),
+            SymbolicArgBinding.buffer(3, state_alloc_id, norm_out_scale_off, label="norm_out_scale"),
             SymbolicArgBinding.buffer(4, scratch_alloc_id, slot_norm, label="norm_out"),
             SymbolicArgBinding.buffer(5, params_alloc_id, _p(32), label="norm_out_p"),
         ),
@@ -1498,6 +1522,7 @@ def _emit_static_constant_payloads(
     bucket_pairs: Sequence[tuple[int, int]],
     num_steps: int,
     *,
+    step_mods_bf16: bytes | None = None,
     prefix_mod_t0_bf16: bytes | None = None,
     norm_out_scales_bf16: bytes | None = None,
 ) -> None:
@@ -1518,6 +1543,11 @@ def _emit_static_constant_payloads(
         )
         payloads[f"dit.pos_ids_{w}x{hh}_i32"] = pos.astype("<i4").tobytes()
 
+    payloads["dit.step_mods_bf16"] = (
+        step_mods_bf16
+        if step_mods_bf16 is not None
+        else f32_to_bf16_bytes(np.zeros((num_steps, 4 * cfg.dit_hidden_size), dtype=np.float32))
+    )
     payloads["dit.prefix_mod_t0_bf16"] = (
         prefix_mod_t0_bf16
         if prefix_mod_t0_bf16 is not None
@@ -1707,7 +1737,7 @@ def pack_qwen21_checkpoint_weights(
             summary["packed_vae_tensors"] += 1
 
     # 4. Precomputed AdaLN tables + static RoPE / sigma / VAE constant tables
-    prefix_mod_t0_bf16, norm_out_scales_bf16 = _precompute_turbo_adaln_tables(
+    step_mods_bf16, prefix_mod_t0_bf16, norm_out_scales_bf16 = _precompute_turbo_adaln_tables(
         linear_1=adaln_sources["time_text_embed.timestep_embedder.linear_1.weight"],
         linear_2=adaln_sources["time_text_embed.timestep_embedder.linear_2.weight"],
         modulation_1=adaln_sources["modulation.1.weight"],
@@ -1718,6 +1748,7 @@ def pack_qwen21_checkpoint_weights(
         cfg,
         buckets,
         num_steps,
+        step_mods_bf16=step_mods_bf16,
         prefix_mod_t0_bf16=prefix_mod_t0_bf16,
         norm_out_scales_bf16=norm_out_scales_bf16,
     )

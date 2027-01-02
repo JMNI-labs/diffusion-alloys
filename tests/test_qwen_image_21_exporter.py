@@ -471,18 +471,27 @@ def test_qwen21_recorded_programs_verify_offsets_dataflow_and_vae_scratch() -> N
             qkv_offs = [b.byte_offset for b in op.bindings[:3]]
             assert len(set(qkv_offs)) == 3
 
-    # Distinct AdaLN scale1/gate1/scale2/gate2 offsets in block 0
+    # Distinct per-step AdaLN scale1/gate1/scale2/gate2/norm_out_scale offsets populated via dit.select_step_mod
+    sel_ops = [op for op in den.ops if getattr(op, "label", "") == "dit.select_step_mod"]
+    assert len(sel_ops) == 1
+    assert sel_ops[0].bindings[0].allocation_id == arts.storage.by_name("abi.scalars").id
+    assert sel_ops[0].bindings[0].byte_offset == 0  # DIFFUSION_STEP_INDEX
+    assert sel_ops[0].bindings[3].allocation_id == state_id
+
     b0_adaln_offs = [
         op.bindings[3].byte_offset
         for op in den.ops
-        if getattr(op, "label", "") in ("dit.b0.adaln1", "dit.b0.adaln2")
+        if getattr(op, "label", "") in ("dit.b0.adaln1", "dit.b0.adaln2", "dit.norm_out")
     ]
+    norm_out_ops = [op for op in den.ops if getattr(op, "label", "") == "dit.norm_out"]
+    assert len(norm_out_ops) == 1
+    assert norm_out_ops[0].bindings[3].allocation_id == state_id
     b0_gate_offs = [
         op.bindings[2].byte_offset
         for op in den.ops
         if getattr(op, "label", "") in ("dit.b0.gated_res_attn", "dit.b0.gated_res_mlp")
     ]
-    assert len(set(b0_adaln_offs + b0_gate_offs)) == 4
+    assert len(set(b0_adaln_offs + b0_gate_offs)) == 5
 
     # STATE_ROWS dataflow: encode initializes latent_f32 and writes prefix_kv; denoise reads prefix_kv
     region_by_name = {r.name: r for r in arts.contract.continuation.regions}
@@ -532,6 +541,7 @@ def test_qwen21_recorded_programs_verify_offsets_dataflow_and_vae_scratch() -> N
         "dit.turbo_sigmas_f32",
         "dit.txt_pos_ids_i32",
         "dit.pos_ids_32x32_i32",
+        "dit.step_mods_bf16",
         "dit.prefix_mod_t0_bf16",
         "dit.norm_out_scales_bf16",
         "dit.zero_shift_bf16",
