@@ -353,7 +353,6 @@ class RealEsrganScratchRegion:
 class RealEsrganScratchLayout:
     """Explicit non-overlapping scratch arena byte offsets for all DECODE buffers."""
 
-    in_rgb_offset: int
     feat_skip_offset: int
     feat_rrdb_offset: int
     feat_rdb_a_offset: int
@@ -597,7 +596,6 @@ def plan_realesrgan_x2plus(
         return offset
 
     scratch_layout = RealEsrganScratchLayout(
-        in_rgb_offset=_alloc_scratch("in_rgb", in_rgb_bytes),
         feat_skip_offset=_alloc_scratch("feat_skip", body64_bytes),
         feat_rrdb_offset=_alloc_scratch("feat_rrdb", body64_bytes),
         feat_rdb_a_offset=_alloc_scratch("feat_rdb_a", body64_bytes),
@@ -613,9 +611,9 @@ def plan_realesrgan_x2plus(
         regions=tuple(scratch_regions),
     )
 
+    # Scratch workspace bytes (FP32 in_rgb lives in STATE_ROWS `state.input_rgb_f32`).
     total_workspace_bytes = (
-        in_rgb_bytes
-        + 4 * body64_bytes  # feat_skip, feat_rrdb, feat_rdb_a, feat_rdb_b
+        4 * body64_bytes  # feat_skip, feat_rrdb, feat_rdb_a, feat_rdb_b
         + rdb_dense_buf_bytes
         + up1_buf_bytes
         + up2_strip_buf_bytes
@@ -1946,31 +1944,33 @@ def build_realesrgan_prepared_artifacts(
             # 5c. Stage 64 B GrainConv2dLastBlendParams template into mutable abi.scalars@128
             # and patch its 4-byte `lanczos_blend` float (offsetof == 32) from runtime
             # CORE_PARAMETER 0 (`abi.scalars@64`), then dispatch conv_last -> RGB8 [y0, y1).
+            # Explicit dst=/src= keywords match smelt.preparation.programs.ProgramRecorder.buffer_copy
+            # (dst=bindings[0], src=bindings[1], serialized by OpRecord.to_bundle_op()).
             dec_rec.buffer_copy(
-                SymbolicArgBinding.buffer(
+                dst=SymbolicArgBinding.buffer(
                     0, scalars_alloc.id, 128, label=f"conv_last_blend_params_live:s{s_idx}"
                 ),
-                SymbolicArgBinding.buffer(
+                src=SymbolicArgBinding.buffer(
                     1,
                     wino_params_alloc.id,
                     param_offsets[(b_idx, "conv_last", s_idx)],
                     label=f"conv_last_blend_params_tmpl:s{s_idx}",
                 ),
-                64,
+                nbytes=64,
                 barrier_before=BarrierKind.DEVICE_FLUSH,
                 label=f"copy_conv_last_params:s{s_idx}",
             )
             dec_rec.buffer_copy(
-                SymbolicArgBinding.buffer(
+                dst=SymbolicArgBinding.buffer(
                     0,
                     scalars_alloc.id,
                     128 + 32,
                     label=f"conv_last_blend_params_live.lanczos_blend:s{s_idx}",
                 ),
-                SymbolicArgBinding.buffer(
+                src=SymbolicArgBinding.buffer(
                     1, scalars_alloc.id, 64, label="core_param:lanczos_blend"
                 ),
-                4,
+                nbytes=4,
                 barrier_before=BarrierKind.DEVICE_FLUSH,
                 label=f"patch_lanczos_blend:s{s_idx}",
             )

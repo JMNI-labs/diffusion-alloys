@@ -368,6 +368,7 @@ def test_planner_workspace_and_bucket_math() -> None:
     assert plan_720p.feat_skip_bytes == 360 * 640 * 64 * 2
     assert plan_720p.rdb_dense_buf_bytes == 4 * (68 * 640 * 32 * 2)
     assert "out_rgb8" not in {r.name for r in plan_720p.scratch_layout.regions}
+    assert "in_rgb" not in {r.name for r in plan_720p.scratch_layout.regions}
     assert plan_720p.up1_buf_bytes == 720 * 1280 * 64 * 2
     assert plan_720p.lanczos_blend == pytest.approx(0.0)
     assert plan_720p.lanczos_tmp_bytes == 0
@@ -936,6 +937,16 @@ def test_realesrgan_decode_scratch_offsets_distinct_and_non_overlapping() -> Non
                 assert copy_tmpl.bindings[1].allocation_id == wino_params_alloc.id
                 tmpl_off = copy_tmpl.bindings[1].byte_offset
                 assert tmpl_off % METAL4_STRIDE_ALIGN_BYTES == 0
+                # Verify real smelt -> forge SymbolicOp serialization direction (src -> dst):
+                # OpRecord.to_bundle_op() unpacks `dst, src = self.bindings`, so
+                # src_allocation_id == wino_params_alloc and dst_allocation_id == scalars_alloc.
+                tmpl_cd = copy_tmpl.to_bundle_op()
+                assert tmpl_cd["op"] == "buffer_copy"
+                assert tmpl_cd["src_allocation_id"] == wino_params_alloc.id
+                assert tmpl_cd["src_offset"] == tmpl_off
+                assert tmpl_cd["dst_allocation_id"] == scalars_alloc.id
+                assert tmpl_cd["dst_offset"] == 128
+                assert tmpl_cd["size"] == 64
 
                 assert patch_blend.op_type is OpType.BUFFER_COPY and patch_blend.copy_nbytes == 4
                 assert patch_blend.barrier_before is BarrierKind.DEVICE_FLUSH
@@ -943,6 +954,13 @@ def test_realesrgan_decode_scratch_offsets_distinct_and_non_overlapping() -> Non
                 assert patch_blend.bindings[0].byte_offset == 128 + 32
                 assert patch_blend.bindings[1].allocation_id == scalars_alloc.id
                 assert patch_blend.bindings[1].byte_offset == 64
+                patch_cd = patch_blend.to_bundle_op()
+                assert patch_cd["op"] == "buffer_copy"
+                assert patch_cd["src_allocation_id"] == scalars_alloc.id
+                assert patch_cd["src_offset"] == 64
+                assert patch_cd["dst_allocation_id"] == scalars_alloc.id
+                assert patch_cd["dst_offset"] == 128 + 32
+                assert patch_cd["size"] == 4
                 assert op.barrier_before is BarrierKind.DEVICE_FLUSH
 
                 p_b = op.bindings[-1]
