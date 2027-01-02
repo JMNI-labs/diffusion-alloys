@@ -924,6 +924,12 @@ def build_realesrgan_prepared_artifacts(
         return off
 
     v_stride_rdb = geometry.num_feat + 4 * geometry.num_grow_ch  # 192
+    # Pack VISION ingest InputConvertParams (max-bucket W, H) into persistent
+    # `abi.wino2d_params` so VISION never aliases `abi.scalars@0` (used by ENCODE seed).
+    _pack_param_slot(
+        ("vision_input_convert",),
+        struct.pack("<4I", max_plan.input_width, max_plan.input_height, 0, 0),
+    )
     bucket_rdb_strips: list[list[tuple[int, int, int, int, int, int, int, int]]] = []
     bucket_body_strips: list[list[tuple[int, int, int]]] = []
     bucket_up1_strips: list[list[tuple[int, int, int]]] = []
@@ -1301,7 +1307,12 @@ def build_realesrgan_prepared_artifacts(
             SymbolicArgBinding.buffer(
                 1, scratch_alloc.id, max_plan.scratch_layout.in_rgb_offset, label="in_rgb"
             ),
-            SymbolicArgBinding.buffer(2, scalars_alloc.id, 0, label="input_convert_params"),
+            SymbolicArgBinding.buffer(
+                2,
+                wino_params_alloc.id,
+                param_offsets[("vision_input_convert",)],
+                label="input_convert_params:vision",
+            ),
         ),
     )
     catalog.add_program(vis_rec.finalize())

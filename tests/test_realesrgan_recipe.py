@@ -808,10 +808,53 @@ def test_realesrgan_decode_scratch_offsets_distinct_and_non_overlapping() -> Non
     params_blob = artifacts.weight_payloads["abi.wino2d_params"]
     assert len(params_blob) == wino_params_alloc.nbytes
 
+    # Verify VISION ingest binds real packed GrainConv2dInputConvertParams (W, H, 0, 0)
+    # in abi.wino2d_params (never uninitialized/seed-bearing abi.scalars@0).
+    vis_prog = next(
+        p for p in artifacts.catalog.programs if p.signature.kind == ProgramKind.VISION
+    )
+    vis_p_b = vis_prog.ops[0].bindings[2]
+    assert vis_p_b.allocation_id == wino_params_alloc.id
+    assert vis_p_b.byte_offset % METAL4_STRIDE_ALIGN_BYTES == 0
+    max_plan = max(bucket_plans, key=lambda p: p.total_workspace_bytes)
+    assert struct.unpack_from("<4I", params_blob, vis_p_b.byte_offset) == (
+        max_plan.input_width,
+        max_plan.input_height,
+        0,
+        0,
+    )
+
     decode_progs_all = [
         p for p in artifacts.catalog.programs if p.signature.kind == ProgramKind.DIFFUSION_DECODE
     ]
     for plan, dec in zip(bucket_plans, decode_progs_all, strict=True):
+        # Verify DECODE InputConvert (W, H, 0, 0), FirstUnshuffle (H, W, H_u, W_u),
+        # and Lanczos4H (H, W, W_out, 0) exact field ordering per grain#69 ABI header.
+        in_conv_b = dec.ops[0].bindings[2]
+        assert in_conv_b.allocation_id == wino_params_alloc.id
+        assert struct.unpack_from("<4I", params_blob, in_conv_b.byte_offset) == (
+            plan.input_width,
+            plan.input_height,
+            0,
+            0,
+        )
+        first_unshuf_b = dec.ops[1].bindings[5]
+        assert first_unshuf_b.allocation_id == wino_params_alloc.id
+        assert struct.unpack_from("<4I", params_blob, first_unshuf_b.byte_offset) == (
+            plan.input_height,
+            plan.input_width,
+            plan.h_u,
+            plan.w_u,
+        )
+        lanczos_op = next(op for op in dec.ops if op.entry_point == GRAIN_KERNEL_LANCZOS4_H)
+        lanczos_b = lanczos_op.bindings[2]
+        assert lanczos_b.allocation_id == wino_params_alloc.id
+        assert struct.unpack_from("<4I", params_blob, lanczos_b.byte_offset) == (
+            plan.input_height,
+            plan.input_width,
+            plan.output_width,
+            0,
+        )
         v_reg = next(r for r in plan.scratch_layout.regions if r.name == "wino_v")
         m_reg = next(r for r in plan.scratch_layout.regions if r.name == "wino_m")
         rdb_reg = next(r for r in plan.scratch_layout.regions if r.name == "rdb_dense_buf")
@@ -1043,3 +1086,602 @@ def test_realesrgan_decode_scratch_offsets_distinct_and_non_overlapping() -> Non
         expected_total_rdb_wino_in += 23 * 3 * plan.num_rdb_strips * 4
     assert checked_dispatches == expected_total_dispatches
     assert checked_rdb_wino_in == expected_total_rdb_wino_in
+
+
+def test_realesrgan_abi_structs_match_grain_packers_bit_exact() -> None:
+    """Cross-check all 7 packed ABI structs in abi.wino2d_params bit-for-bit against grain#69."""
+    pytest.importorskip("smelt.preparation")
+    gspec = pytest.importorskip("grain.specialize")
+    from smelt.components.capacity import ProgramKind
+
+    artifacts = build_realesrgan_prepared_artifacts(arm_name="wino2d_f16")
+    params_blob = artifacts.weight_payloads["abi.wino2d_params"]
+    wino_params_alloc = artifacts.storage.by_name("abi.wino2d_params")
+
+    vis_prog = next(
+        p for p in artifacts.catalog.programs if p.signature.kind == ProgramKind.VISION
+    )
+    max_plan = max(
+        (plan_realesrgan_x2plus(b.width // 2, b.height // 2) for b in REALESRGAN_X2PLUS_RECIPE.resolution_buckets),
+        key=lambda p: p.total_workspace_bytes,
+    )
+    v_off = vis_prog.ops[0].bindings[2].byte_offset
+    assert params_blob[v_off : v_off + 16] == gspec.pack_conv2d_input_convert_params(
+        max_plan.input_width, max_plan.input_height
+    )
+
+    decode_progs = [
+        p for p in artifacts.catalog.programs if p.signature.kind == ProgramKind.DIFFUSION_DECODE
+    ]
+    for bucket, dec in zip(REALESRGAN_X2PLUS_RECIPE.resolution_buckets, decode_progs, strict=True):
+        plan = plan_realesrgan_x2plus(bucket.width // 2, bucket.height // 2)
+        checked_kinds: set[str] = set()
+        for op in dec.ops:
+            p_b = next(
+                (b for b in op.bindings if b.allocation_id == wino_params_alloc.id),
+                None,
+            )
+            assert p_b is not None
+            off = p_b.byte_offset
+            if op.entry_point == GRAIN_KERNEL_INPUT_TO_RGB:
+                w, h, stride, fmt = struct.unpack_from("<4I", params_blob, off)
+                assert params_blob[off : off + 16] == gspec.pack_conv2d_input_convert_params(
+                    w, h, src_row_stride=stride, fmt=fmt
+                )
+                checked_kinds.add("input_convert")
+            elif op.entry_point == GRAIN_KERNEL_CONV_FIRST:
+                h, w, hu, wu = struct.unpack_from("<4I", params_blob, off)
+                assert params_blob[off : off + 16] == gspec.pack_conv2d_first_unshuffle_params(
+                    h, w, h_u=hu, w_u=wu
+                )
+                checked_kinds.add("conv_first")
+            elif op.entry_point == GRAIN_KERNEL_WINO_IN:
+                h_in, w_in, h_out, w_out, cin, v_str, c_off, ty0, sh, tw, up2x, y_base = (
+                    struct.unpack_from("<11Ii", params_blob, off)
+                )
+                assert params_blob[off : off + 48] == gspec.pack_wino2d_in_params(
+                    h_in,
+                    w_in,
+                    h_out,
+                    w_out,
+                    cin,
+                    v_stride=v_str,
+                    c_dst_off=c_off,
+                    ty0=ty0,
+                    strip_h=sh,
+                    tile_w=tw,
+                    upsample2x=up2x,
+                    y_in_base=y_base,
+                )
+                checked_kinds.add("wino_in")
+            elif op.entry_point in (GRAIN_KERNEL_WINO_GEMM_N32, GRAIN_KERNEL_WINO_GEMM_N64):
+                tiles, cin, v_str, cout = struct.unpack_from("<4I", params_blob, off)
+                assert params_blob[off : off + 16] == gspec.pack_wino2d_gemm_params(
+                    tiles, cin, cout, v_stride=v_str
+                )
+                checked_kinds.add("wino_gemm")
+            elif op.entry_point == GRAIN_KERNEL_WINO_OUT:
+                h_out, w_out, cout, ty0, sh, tw, flags, y_base, y_lo, y_hi, r1, r2 = (
+                    struct.unpack_from("<7Ii2I2f", params_blob, off)
+                )
+                assert params_blob[off : off + 48] == gspec.pack_wino2d_out_params(
+                    h_out,
+                    w_out,
+                    cout,
+                    ty0=ty0,
+                    strip_h=sh,
+                    tile_w=tw,
+                    flags=flags,
+                    y_out_base=y_base,
+                    y_clip_lo=y_lo,
+                    y_clip_hi=y_hi,
+                    res1_scale=r1,
+                    res2_scale=r2,
+                )
+                checked_kinds.add("wino_out")
+            elif op.entry_point == GRAIN_KERNEL_LANCZOS4_H:
+                h, w, w_out, _pad = struct.unpack_from("<4I", params_blob, off)
+                assert params_blob[off : off + 16] == gspec.pack_lanczos4_h_params(
+                    h, w, w_out=w_out
+                )
+                checked_kinds.add("lanczos4_h")
+            elif op.entry_point == GRAIN_KERNEL_CONV_LAST_BLEND:
+                (
+                    h2,
+                    w2,
+                    h_out,
+                    w_out,
+                    h_in,
+                    stride,
+                    out_mode,
+                    write_f32,
+                    blend,
+                    y_s,
+                    y_e,
+                    y_hr_base,
+                    hr_rows,
+                    _p0,
+                    _p1,
+                    _p2,
+                ) = struct.unpack_from("<8If2Ii4I", params_blob, off)
+                assert params_blob[off : off + 64] == gspec.pack_conv2d_last_blend_params(
+                    h2,
+                    w2,
+                    h_out,
+                    w_out,
+                    h_in,
+                    dst_row_stride=stride,
+                    out_mode=out_mode,
+                    write_f32=write_f32,
+                    lanczos_blend=blend,
+                    y_out_start=y_s,
+                    y_out_end=y_e,
+                    y_hr_base=y_hr_base,
+                    hr_rows=hr_rows,
+                )
+                checked_kinds.add("conv_last")
+        assert checked_kinds == {
+            "input_convert",
+            "conv_first",
+            "wino_in",
+            "wino_gemm",
+            "wino_out",
+            "lanczos4_h",
+            "conv_last",
+        }
+        del plan
+
+
+def test_realesrgan_strip_tiled_schedule_matches_full_frame_fp64() -> None:
+    """Execute the unpacked Contract-v4 strip ABI structs in FP64 vs full-frame direct conv2d.
+
+    Exercises multi-strip RDB (including double-residual RDB3, y_in_base, y_out_base,
+    y_clip_lo/y_clip_hi, incremental c_dst_off into V_stride=192), strip-tiled conv_body,
+    conv_up1 (upsample2x=1), and fused strip-tiled tail (conv_up2 -> conv_hr -> conv_last
+    with y_hr_base / hr_rows) and proves < 1e-12 numerical parity with full-frame execution.
+    """
+    pytest.importorskip("smelt.preparation")
+    from diffusion_alloys.recipes._types import ResolutionBucket
+    from smelt.components.capacity import ProgramKind
+
+    # 32x64 output -> 16x32 input -> 8x16 unshuffled; rdb_strip_h=6 -> 3 RDB strips,
+    # target_tiles=96 -> 2 up1 strips + 4 fused tail strips.
+    bucket = ResolutionBucket(width=32, height=64, frames=1, label="strip-num-test")
+    artifacts = build_realesrgan_prepared_artifacts(
+        arm_name="wino2d_f16",
+        buckets=(bucket,),
+        rdb_strip_h=6,
+        target_tiles=96,
+    )
+    plan = plan_realesrgan_x2plus(16, 32, rdb_strip_h=6, target_tiles=96)
+    assert plan.num_rdb_strips == 3
+    assert plan.num_tail_strips >= 2
+    num_up1_strips = (plan.h_u + plan.up1_strip_tile_h - 1) // plan.up1_strip_tile_h
+    assert num_up1_strips >= 2
+
+    params_blob = artifacts.weight_payloads["abi.wino2d_params"]
+    dec = next(
+        p for p in artifacts.catalog.programs if p.signature.kind == ProgramKind.DIFFUSION_DECODE
+    )
+
+    def _conv3x3_spatial(
+        x: np.ndarray,
+        w: np.ndarray,
+        b: np.ndarray,
+        *,
+        h_out: int,
+        w_out: int,
+        ty0: int,
+        strip_h: int,
+        upsample2x: int,
+        y_in_base: int,
+        y_out_base: int,
+        y_clip_lo: int,
+        y_clip_hi: int,
+        flags: int,
+        res1: np.ndarray | None = None,
+        res2: np.ndarray | None = None,
+        res1_scale: float = 0.0,
+        res2_scale: float = 0.0,
+        dst: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Exact FP64 semantic simulator of grain#69 wino_in -> gemm -> wino_out strip ABI."""
+        h_in, w_in, cin = x.shape
+        cout = w.shape[0]
+        if dst is None:
+            dst = np.zeros((h_out, w_out, cout), dtype=np.float64)
+        # Extract the exact [y_row_lo, y_row_hi) tile window covered by (ty0, strip_h)
+        y_row_lo = 2 * ty0
+        y_row_hi = min(h_out, 2 * (ty0 + strip_h))
+        for y in range(max(y_row_lo, y_clip_lo), min(y_row_hi, y_clip_hi)):
+            for x_pos in range(w_out):
+                acc = b.copy()
+                for ky in (-1, 0, 1):
+                    gy = y + ky
+                    if gy < 0 or gy >= h_out:
+                        continue
+                    sy = (gy // 2) if upsample2x else gy
+                    ly = sy - y_in_base
+                    if ly < 0 or ly >= h_in:
+                        continue
+                    for kx in (-1, 0, 1):
+                        gx = x_pos + kx
+                        if gx < 0 or gx >= w_out:
+                            continue
+                        sx = (gx // 2) if upsample2x else gx
+                        if sx < 0 or sx >= w_in:
+                            continue
+                        acc += w[:, :, ky + 1, kx + 1] @ x[ly, sx]
+                if flags == 1:
+                    acc = np.where(acc >= 0.0, acc, 0.2 * acc)
+                elif flags == 2:
+                    assert res1 is not None
+                    acc = res1[y, x_pos] + res1_scale * acc
+                elif flags == 4:
+                    assert res1 is not None and res2 is not None
+                    acc = res2[y, x_pos] + res2_scale * (res1[y, x_pos] + res1_scale * acc)
+                dst[y - y_out_base, x_pos] = acc
+        return dst
+
+    rng = np.random.default_rng(20270102)
+    # 1. Multi-strip RDB3 (double residual, 5 dense-concat convs, V_stride=192)
+    x_rrdb_in = rng.standard_normal((plan.h_u, plan.w_u, 64)) * 0.2
+    x_rdb2_out = rng.standard_normal((plan.h_u, plan.w_u, 64)) * 0.2
+    rdb_ws = [
+        rng.standard_normal((cout, cin, 3, 3)) * 0.05
+        for cin, cout in REALESRGAN_X2PLUS_GEOMETRY.rdb_channel_pairs
+    ]
+    rdb_bs = [rng.standard_normal((cout,)) * 0.05 for _, cout in REALESRGAN_X2PLUS_GEOMETRY.rdb_channel_pairs]
+
+    # Full-frame reference RDB3
+    cur_cat = x_rdb2_out
+    for c_idx in range(4):
+        yc = _conv3x3_spatial(
+            cur_cat,
+            rdb_ws[c_idx],
+            rdb_bs[c_idx],
+            h_out=plan.h_u,
+            w_out=plan.w_u,
+            ty0=0,
+            strip_h=plan.tile_h_u,
+            upsample2x=0,
+            y_in_base=0,
+            y_out_base=0,
+            y_clip_lo=0,
+            y_clip_hi=plan.h_u,
+            flags=1,
+        )
+        cur_cat = np.concatenate([cur_cat, yc], axis=-1)
+    ref_rdb3 = _conv3x3_spatial(
+        cur_cat,
+        rdb_ws[4],
+        rdb_bs[4],
+        h_out=plan.h_u,
+        w_out=plan.w_u,
+        ty0=0,
+        strip_h=plan.tile_h_u,
+        upsample2x=0,
+        y_in_base=0,
+        y_out_base=0,
+        y_clip_lo=0,
+        y_clip_hi=plan.h_u,
+        flags=4,
+        res1=x_rdb2_out,
+        res2=x_rrdb_in,
+        res1_scale=float(np.float32(0.2)),
+        res2_scale=float(np.float32(0.2)),
+    )
+
+    # Strip-tiled execution driven directly by RDB3's unpacked abi.wino2d_params structs
+    rdb_stride = plan.num_rdb_strips * 15
+    rdb3_ops = dec.ops[2 + 2 * rdb_stride : 2 + 3 * rdb_stride]
+    strip_rdb3_out = np.full((plan.h_u, plan.w_u, 64), np.nan, dtype=np.float64)
+    for s in range(plan.num_rdb_strips):
+        s_ops = rdb3_ops[s * 15 : (s + 1) * 15]
+        # Strip-local 192ch assembled incrementally via (c_dst_off, Cin)
+        v_strip: np.ndarray | None = None
+        strip_y_base = 0
+        strip_rows_s = 0
+        x_slices: list[np.ndarray] = []
+        for c in range(5):
+            op_in, op_gm, op_out = s_ops[3 * c : 3 * c + 3]
+            h_in, w_in, h_out, w_out, cin_in, v_str, c_off, ty0, sh, tw, up2x, y_in_b = (
+                struct.unpack_from("<11Ii", params_blob, op_in.bindings[2].byte_offset)
+            )
+            _t, cin_g, v_str_g, cout_g = struct.unpack_from(
+                "<4I", params_blob, op_gm.bindings[3].byte_offset
+            )
+            ho_o, wo_o, co_o, ty0_o, sh_o, tw_o, flags, y_out_b, y_lo, y_hi, r1s, r2s = (
+                struct.unpack_from("<7Ii2I2f", params_blob, op_out.bindings[-1].byte_offset)
+            )
+            assert (v_str, v_str_g, ho_o, wo_o, co_o, ty0_o, sh_o, tw_o) == (
+                192,
+                192,
+                h_out,
+                w_out,
+                cout_g,
+                ty0,
+                sh,
+                tw,
+            )
+            if c == 0:
+                strip_rows_s = y_hi - y_lo
+                strip_y_base = y_out_b
+                v_strip = np.zeros((strip_rows_s, w_out, v_str), dtype=np.float64)
+                # Copy halo window of global x_rdb2_out into v_strip[..., 0:64]
+                assert h_in == plan.h_u and y_in_b == 0 and c_off == 0 and cin_in == 64
+                v_strip[:, :, 0:64] = x_rdb2_out[y_lo:y_hi, :, :]
+                # conv1 reads global x_rdb2_out with y_in_base=0 -> writes strip-local x1
+                x_slice = np.zeros((strip_rows_s, w_out, 32), dtype=np.float64)
+                _conv3x3_spatial(
+                    x_rdb2_out,
+                    rdb_ws[0],
+                    rdb_bs[0],
+                    h_out=h_out,
+                    w_out=w_out,
+                    ty0=ty0,
+                    strip_h=sh,
+                    upsample2x=up2x,
+                    y_in_base=y_in_b,
+                    y_out_base=y_out_b,
+                    y_clip_lo=y_lo,
+                    y_clip_hi=y_hi,
+                    flags=flags,
+                    dst=x_slice,
+                )
+                x_slices.append(x_slice)
+            else:
+                assert v_strip is not None
+                assert h_in == strip_rows_s and y_in_b == strip_y_base
+                v_strip[:, :, c_off : c_off + cin_in] = x_slices[c - 1]
+                cat_in = v_strip[:, :, :cin_g]
+                if c < 4:
+                    x_slice = np.zeros((strip_rows_s, w_out, 32), dtype=np.float64)
+                    _conv3x3_spatial(
+                        cat_in,
+                        rdb_ws[c],
+                        rdb_bs[c],
+                        h_out=h_out,
+                        w_out=w_out,
+                        ty0=ty0,
+                        strip_h=sh,
+                        upsample2x=up2x,
+                        y_in_base=strip_y_base,
+                        y_out_base=y_out_b,
+                        y_clip_lo=y_lo,
+                        y_clip_hi=y_hi,
+                        flags=flags,
+                        dst=x_slice,
+                    )
+                    x_slices.append(x_slice)
+                else:
+                    assert flags == 4 and y_out_b == 0
+                    _conv3x3_spatial(
+                        cat_in,
+                        rdb_ws[4],
+                        rdb_bs[4],
+                        h_out=h_out,
+                        w_out=w_out,
+                        ty0=ty0,
+                        strip_h=sh,
+                        upsample2x=up2x,
+                        y_in_base=strip_y_base,
+                        y_out_base=y_out_b,
+                        y_clip_lo=y_lo,
+                        y_clip_hi=y_hi,
+                        flags=flags,
+                        res1=x_rdb2_out,
+                        res2=x_rrdb_in,
+                        res1_scale=r1s,
+                        res2_scale=r2s,
+                        dst=strip_rdb3_out,
+                    )
+    assert np.all(np.isfinite(strip_rdb3_out))
+    assert float(np.max(np.abs(strip_rdb3_out - ref_rdb3))) < 1e-12
+
+    # 2. Multi-strip conv_up1 (upsample2x=1) + fused tail (conv_up2 -> conv_hr -> conv_last)
+    w_up1 = rng.standard_normal((64, 64, 3, 3)) * 0.05
+    b_up1 = rng.standard_normal((64,)) * 0.05
+    w_up2 = rng.standard_normal((64, 64, 3, 3)) * 0.05
+    b_up2 = rng.standard_normal((64,)) * 0.05
+    w_hr = rng.standard_normal((64, 64, 3, 3)) * 0.05
+    b_hr = rng.standard_normal((64,)) * 0.05
+    w_last = rng.standard_normal((3, 64, 3, 3)) * 0.05
+    b_last = rng.standard_normal((3,)) * 0.05
+
+    h1, w1 = 2 * plan.h_u, 2 * plan.w_u
+    h2, w2 = 4 * plan.h_u, 4 * plan.w_u
+    ref_up1 = _conv3x3_spatial(
+        ref_rdb3,
+        w_up1,
+        b_up1,
+        h_out=h1,
+        w_out=w1,
+        ty0=0,
+        strip_h=plan.h_u,
+        upsample2x=1,
+        y_in_base=0,
+        y_out_base=0,
+        y_clip_lo=0,
+        y_clip_hi=h1,
+        flags=1,
+    )
+    ref_up2 = _conv3x3_spatial(
+        ref_up1,
+        w_up2,
+        b_up2,
+        h_out=h2,
+        w_out=w2,
+        ty0=0,
+        strip_h=2 * plan.h_u,
+        upsample2x=1,
+        y_in_base=0,
+        y_out_base=0,
+        y_clip_lo=0,
+        y_clip_hi=h2,
+        flags=1,
+    )
+    ref_hr = _conv3x3_spatial(
+        ref_up2,
+        w_hr,
+        b_hr,
+        h_out=h2,
+        w_out=w2,
+        ty0=0,
+        strip_h=2 * plan.h_u,
+        upsample2x=0,
+        y_in_base=0,
+        y_out_base=0,
+        y_clip_lo=0,
+        y_clip_hi=h2,
+        flags=1,
+    )
+    ref_last = _conv3x3_spatial(
+        ref_hr,
+        w_last,
+        b_last,
+        h_out=h2,
+        w_out=w2,
+        ty0=0,
+        strip_h=2 * plan.h_u,
+        upsample2x=0,
+        y_in_base=0,
+        y_out_base=0,
+        y_clip_lo=0,
+        y_clip_hi=plan.output_height,
+        flags=0,
+    )[: plan.output_height, : plan.output_width, :]
+
+    # Strip-tiled conv_up1 driven by unpacked ABI structs
+    num_body_strips = (plan.tile_h_u + plan.body_strip_tile_h - 1) // plan.body_strip_tile_h
+    up1_start = 2 + 69 * rdb_stride + num_body_strips * 3
+    up1_ops = dec.ops[up1_start : up1_start + num_up1_strips * 3]
+    strip_up1 = np.full((h1, w1, 64), np.nan, dtype=np.float64)
+    for s in range(num_up1_strips):
+        op_in, _op_gm, op_out = up1_ops[3 * s : 3 * s + 3]
+        h_in, w_in, h_out, w_out, _c, _vs, _co, ty0, sh, _tw, up2x, y_in_b = (
+            struct.unpack_from("<11Ii", params_blob, op_in.bindings[2].byte_offset)
+        )
+        _ho, _wo, _co2, _ty0, _sh, _tw2, flags, y_out_b, y_lo, y_hi, _r1, _r2 = (
+            struct.unpack_from("<7Ii2I2f", params_blob, op_out.bindings[-1].byte_offset)
+        )
+        _conv3x3_spatial(
+            strip_rdb3_out,
+            w_up1,
+            b_up1,
+            h_out=h_out,
+            w_out=w_out,
+            ty0=ty0,
+            strip_h=sh,
+            upsample2x=up2x,
+            y_in_base=y_in_b,
+            y_out_base=y_out_b,
+            y_clip_lo=y_lo,
+            y_clip_hi=y_hi,
+            flags=flags,
+            dst=strip_up1,
+        )
+    assert np.all(np.isfinite(strip_up1))
+    assert float(np.max(np.abs(strip_up1 - ref_up1))) < 1e-12
+
+    # Strip-tiled fused tail (conv_up2 -> conv_hr -> conv_last) driven by unpacked ABI structs
+    tail_start = up1_start + num_up1_strips * 3 + 1
+    tail_ops = dec.ops[tail_start:]
+    strip_last = np.full((plan.output_height, plan.output_width, 3), np.nan, dtype=np.float64)
+    for s in range(plan.num_tail_strips):
+        up2_in, _u2g, up2_out, hr_in, _hrg, hr_out, last_op = tail_ops[7 * s : 7 * (s + 1)]
+        _h, _w, h_out, w_out, _c, _vs, _co, ty0, sh, _tw, up2x, y_in_b = struct.unpack_from(
+            "<11Ii", params_blob, up2_in.bindings[2].byte_offset
+        )
+        _ho, _wo, _co2, _ty0, _sh, _tw2, flags, y_out_b, y_lo, y_hi, _r1, _r2 = (
+            struct.unpack_from("<7Ii2I2f", params_blob, up2_out.bindings[-1].byte_offset)
+        )
+        s_rows = y_hi - y_lo
+        up2_buf = np.zeros((s_rows, w2, 64), dtype=np.float64)
+        _conv3x3_spatial(
+            strip_up1,
+            w_up2,
+            b_up2,
+            h_out=h_out,
+            w_out=w_out,
+            ty0=ty0,
+            strip_h=sh,
+            upsample2x=up2x,
+            y_in_base=y_in_b,
+            y_out_base=y_out_b,
+            y_clip_lo=y_lo,
+            y_clip_hi=y_hi,
+            flags=flags,
+            dst=up2_buf,
+        )
+
+        hr_h_in, _hw, hr_ho, hr_wo, _hc, _hvs, _hco, hr_ty0, hr_sh, _htw, hr_up2x, hr_yin_b = (
+            struct.unpack_from("<11Ii", params_blob, hr_in.bindings[2].byte_offset)
+        )
+        _hho, _hwo, _hco2, _hty0, _hsh, _htw2, hr_flags, hr_yout_b, hr_lo, hr_hi, _hr1, _hr2 = (
+            struct.unpack_from("<7Ii2I2f", params_blob, hr_out.bindings[-1].byte_offset)
+        )
+        assert hr_h_in == s_rows and hr_yin_b == y_out_b
+        hr_buf = np.zeros((s_rows, w2, 64), dtype=np.float64)
+        _conv3x3_spatial(
+            up2_buf,
+            w_hr,
+            b_hr,
+            h_out=hr_ho,
+            w_out=hr_wo,
+            ty0=hr_ty0,
+            strip_h=hr_sh,
+            upsample2x=hr_up2x,
+            y_in_base=hr_yin_b,
+            y_out_base=hr_yout_b,
+            y_clip_lo=hr_lo,
+            y_clip_hi=hr_hi,
+            flags=hr_flags,
+            dst=hr_buf,
+        )
+
+        (
+            l_h2,
+            l_w2,
+            l_hout,
+            l_wout,
+            _l_hin,
+            _l_st,
+            _l_om,
+            _l_wf,
+            _l_bl,
+            y_s,
+            y_e,
+            y_hr_base,
+            hr_rows,
+            _p0,
+            _p1,
+            _p2,
+        ) = struct.unpack_from("<8If2Ii4I", params_blob, last_op.bindings[-1].byte_offset)
+        assert (l_h2, l_w2, l_hout, l_wout, y_hr_base, hr_rows) == (
+            h2,
+            w2,
+            plan.output_height,
+            plan.output_width,
+            hr_yout_b,
+            s_rows,
+        )
+        # Direct 3x3 conv_last over strip [y_s, y_e) reading strip-local hr_buf[0..hr_rows)
+        for y in range(y_s, y_e):
+            for x_pos in range(l_wout):
+                acc = b_last.copy()
+                for ky in (-1, 0, 1):
+                    gy = y + ky
+                    if gy < 0 or gy >= l_h2:
+                        continue
+                    ly = gy - y_hr_base
+                    assert 0 <= ly < hr_rows
+                    for kx in (-1, 0, 1):
+                        gx = x_pos + kx
+                        if gx < 0 or gx >= l_w2:
+                            continue
+                        acc += w_last[:, :, ky + 1, kx + 1] @ hr_buf[ly, gx]
+                strip_last[y, x_pos] = acc
+
+    assert np.all(np.isfinite(strip_last))
+    assert float(np.max(np.abs(strip_last - ref_last))) < 1e-12
