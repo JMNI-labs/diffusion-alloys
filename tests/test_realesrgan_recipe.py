@@ -471,30 +471,46 @@ def test_realesrgan_contract_v4_prepared_artifacts_and_protobuf_roundtrip() -> N
     ]
     assert len(decode_progs) == 3
 
-    for dec in decode_progs:
+    for bucket, dec in zip(REALESRGAN_X2PLUS_RECIPE.resolution_buckets, decode_progs, strict=True):
+        ws = plan_realesrgan_x2plus(bucket.width // 2, bucket.height // 2)
+        num_body_strips = (ws.tile_h_u + ws.body_strip_tile_h - 1) // ws.body_strip_tile_h
+        num_up1_strips = (ws.h_u + ws.up1_strip_tile_h - 1) // ws.up1_strip_tile_h
         entry_points = {op.entry_point for op in dec.ops}
         assert entry_points == set(REALESRGAN_GRAIN_KERNELS)
         assert all(op.kernel_name == GRAIN_WINO2D_LIBRARY for op in dec.ops)
-        # Exact per-kernel counts:
+        # Exact per-kernel counts with real per-strip tiling across the full frame:
         #   input_to_rgb: 1
         #   conv_first:   1
-        #   wino_in:      349
-        #   wino_n32:     69 * 4 = 276 (conv1..4 in 69 RDBs)
-        #   wino_n64:     69 * 1 + 4 = 73 (conv5 in 69 RDBs + body, up1, up2, hr)
-        #   wino_out:     349
+        #   wino_in:      69*5*num_rdb_strips + num_body_strips + num_up1_strips + 2*num_tail_strips
+        #   wino_n32:     69*4*num_rdb_strips (conv1..4 in 69 RDBs)
+        #   wino_n64:     69*1*num_rdb_strips + num_body_strips + num_up1_strips + 2*num_tail_strips
+        #   wino_out:     same as wino_in
         #   lanczos4_h:   1
-        #   conv_last:    1
+        #   conv_last:    num_tail_strips
+        expected_wino = (
+            69 * 5 * ws.num_rdb_strips
+            + num_body_strips
+            + num_up1_strips
+            + 2 * ws.num_tail_strips
+        )
+        expected_n32 = 69 * 4 * ws.num_rdb_strips
+        expected_n64 = (
+            69 * 1 * ws.num_rdb_strips
+            + num_body_strips
+            + num_up1_strips
+            + 2 * ws.num_tail_strips
+        )
         counts: dict[str, int] = {}
         for op in dec.ops:
             counts[op.entry_point] = counts.get(op.entry_point, 0) + 1
         assert counts[GRAIN_KERNEL_INPUT_TO_RGB] == 1
         assert counts[GRAIN_KERNEL_CONV_FIRST] == 1
-        assert counts[GRAIN_KERNEL_WINO_IN] == 349
-        assert counts[GRAIN_KERNEL_WINO_GEMM_N32] == 276
-        assert counts[GRAIN_KERNEL_WINO_GEMM_N64] == 73
-        assert counts[GRAIN_KERNEL_WINO_OUT] == 349
+        assert counts[GRAIN_KERNEL_WINO_IN] == expected_wino
+        assert counts[GRAIN_KERNEL_WINO_GEMM_N32] == expected_n32
+        assert counts[GRAIN_KERNEL_WINO_GEMM_N64] == expected_n64
+        assert counts[GRAIN_KERNEL_WINO_OUT] == expected_wino
         assert counts[GRAIN_KERNEL_LANCZOS4_H] == 1
-        assert counts[GRAIN_KERNEL_CONV_LAST_BLEND] == 1
+        assert counts[GRAIN_KERNEL_CONV_LAST_BLEND] == ws.num_tail_strips
         # Verify exact threadgroup thread counts match grain.catalog["conv2d_winograd_nax"]
         expected_tg_threads = {
             GRAIN_KERNEL_INPUT_TO_RGB: 256,
@@ -670,9 +686,12 @@ def test_realesrgan_slab_layout_exporter_and_contract_v4_exact_offset_parity(
     ]
     assert len(decode_progs) == 3
 
-    expected_wino_layers = expected_realesrgan_wino_layers(REALESRGAN_X2PLUS_GEOMETRY)
-    for dec in decode_progs:
+    for bucket, dec in zip(REALESRGAN_X2PLUS_RECIPE.resolution_buckets, decode_progs, strict=True):
+        ws = plan_realesrgan_x2plus(bucket.width // 2, bucket.height // 2)
+        num_body_strips = (ws.tile_h_u + ws.body_strip_tile_h - 1) // ws.body_strip_tile_h
+        num_up1_strips = (ws.h_u + ws.up1_strip_tile_h - 1) // ws.up1_strip_tile_h
         bound_weights: dict[str, int] = {}
+        weight_use_counts: dict[str, int] = {}
         wino_in_grid_x: list[int] = []
         for op in dec.ops:
             if op.entry_point == GRAIN_KERNEL_WINO_IN:
@@ -680,9 +699,6 @@ def test_realesrgan_slab_layout_exporter_and_contract_v4_exact_offset_parity(
             for binding in op.bindings:
                 if binding.allocation_id == weights_alloc.id:
                     assert binding.label, f"Missing label on weight binding in {op.entry_point}"
-                    assert binding.label not in bound_weights, (
-                        f"Duplicate weight binding {binding.label!r} in {dec.name}"
-                    )
                     spec = slab_layout.entry(binding.label)
                     assert binding.byte_offset == spec.byte_offset, (
                         f"Offset mismatch for {binding.label!r}: "
@@ -691,19 +707,30 @@ def test_realesrgan_slab_layout_exporter_and_contract_v4_exact_offset_parity(
                     assert binding.byte_offset + spec.byte_length <= weights_alloc.nbytes
                     if binding.byte_offset == 0:
                         assert binding.label == "body.0.rdb1.conv1.wino_u"
+                    prev_off = bound_weights.get(binding.label)
+                    if prev_off is not None:
+                        assert prev_off == binding.byte_offset
                     bound_weights[binding.label] = binding.byte_offset
+                    weight_use_counts[binding.label] = weight_use_counts.get(binding.label, 0) + 1
 
-        # All 702 tensors (349 wino_u + conv_first/last weights + 351 biases) bound exactly once
+        # All 702 tensors (349 wino_u + conv_first/last weights + 351 biases) bound across strips
         assert set(bound_weights.keys()) == {e.name for e in slab_layout.entries}
+        assert weight_use_counts["conv_first.weight"] == 1
+        assert weight_use_counts["body.0.rdb1.conv1.wino_u"] == ws.num_rdb_strips
+        assert weight_use_counts["conv_body.wino_u"] == num_body_strips
+        assert weight_use_counts["conv_up1.wino_u"] == num_up1_strips
+        assert weight_use_counts["conv_up2.wino_u"] == ws.num_tail_strips
+        assert weight_use_counts["conv_hr.wino_u"] == ws.num_tail_strips
+        assert weight_use_counts["conv_last.weight_transposed"] == ws.num_tail_strips
 
-        # Verify incremental Winograd input-transform grid_x:
-        # RDB conv1 transforms rdb_in (64ch -> grid_x=2); conv2..conv5 incrementally transform
-        # the preceding 32ch slice rdb_x1..rdb_x4 into wino_v[c_v_offset..] (grid_x=1);
-        # tail layers transform 64ch -> grid_x=2.
-        expected_grid_x = [
-            2 if (prefix.endswith(".conv1") or not prefix.startswith("body.")) else 1
-            for prefix, _cin, _cout in expected_wino_layers
-        ]
+        # Verify incremental Winograd input-transform grid_x across all emitted strips:
+        # Each RDB runs num_rdb_strips strips of [2, 1, 1, 1, 1]; tail stages all run grid_x=2.
+        expected_grid_x = (
+            [2, 1, 1, 1, 1] * (69 * ws.num_rdb_strips)
+            + [2] * num_body_strips
+            + [2] * num_up1_strips
+            + [2, 2] * ws.num_tail_strips
+        )
         assert wino_in_grid_x == expected_grid_x
 
 
@@ -770,83 +797,184 @@ def test_realesrgan_decode_scratch_offsets_distinct_and_non_overlapping() -> Non
                 checked_rdb_wino_in += 1
             checked_dispatches += 1
 
-    # Verify exact dense-concat producer->consumer slice chain AND packed binary ABI
-    # structs (GrainWino2dInParams <11Ii and GrainWino2dGemmParams <4I) in
-    # `artifacts.weight_payloads["abi.wino2d_params"]` for all 5 RDB convs and all 4 tail layers.
+    # Verify exact dense-concat producer->consumer slice chain, packed binary ABI
+    # structs (GrainWino2dInParams <11Ii, GrainWino2dGemmParams <4I,
+    # GrainWino2dOutParams <7Ii2I2f, GrainConv2dLastBlendParams <8If2Ii4I) in
+    # `artifacts.weight_payloads["abi.wino2d_params"]`, FULL-FRAME strip coverage
+    # (zero truncation), AND strict wino_v / wino_m / strip buffer bounds for EVERY
+    # dispatch across ALL buckets!
     wino_params_alloc = artifacts.storage.by_name("abi.wino2d_params")
     assert "abi.wino2d_params" in artifacts.weight_payloads
     params_blob = artifacts.weight_payloads["abi.wino2d_params"]
     assert len(params_blob) == wino_params_alloc.nbytes
 
-    first_dec = next(
+    decode_progs_all = [
         p for p in artifacts.catalog.programs if p.signature.kind == ProgramKind.DIFFUSION_DECODE
-    )
+    ]
+    for plan, dec in zip(bucket_plans, decode_progs_all, strict=True):
+        v_reg = next(r for r in plan.scratch_layout.regions if r.name == "wino_v")
+        m_reg = next(r for r in plan.scratch_layout.regions if r.name == "wino_m")
+        rdb_reg = next(r for r in plan.scratch_layout.regions if r.name == "rdb_dense_buf")
+        num_body_strips = (plan.tile_h_u + plan.body_strip_tile_h - 1) // plan.body_strip_tile_h
+        num_up1_strips = (plan.h_u + plan.up1_strip_tile_h - 1) // plan.up1_strip_tile_h
+
+        # 1. Verify EVERY single wino_in / wino_gemm / conv_last dispatch fits strictly
+        # inside wino_v, wino_m, and hr_strip_buf (ZERO buffer overrun).
+        for op in dec.ops:
+            if op.entry_point == GRAIN_KERNEL_WINO_IN:
+                p_b = op.bindings[2]
+                assert p_b.allocation_id == wino_params_alloc.id
+                assert p_b.byte_offset % METAL4_STRIDE_ALIGN_BYTES == 0
+                (
+                    h_in,
+                    w_in,
+                    h_out,
+                    w_out,
+                    cin_in,
+                    v_stride_in,
+                    c_dst_off,
+                    ty0,
+                    strip_h,
+                    tile_w,
+                    _up2x,
+                    _y_in_base,
+                ) = struct.unpack_from("<11Ii", params_blob, p_b.byte_offset)
+                assert cin_in > 0 and cin_in % 8 == 0
+                assert v_stride_in % 8 == 0 and c_dst_off % 8 == 0
+                assert c_dst_off + cin_in <= v_stride_in
+                assert strip_h > 0 and ty0 + strip_h <= (h_out + 1) // 2
+                assert tile_w == (w_out + 1) // 2
+                tiles_in = strip_h * tile_w
+                assert 16 * tiles_in * v_stride_in * 2 <= v_reg.byte_length
+                assert h_in > 0 and w_in > 0
+            elif op.entry_point in (GRAIN_KERNEL_WINO_GEMM_N32, GRAIN_KERNEL_WINO_GEMM_N64):
+                p_b = op.bindings[3]
+                assert p_b.allocation_id == wino_params_alloc.id
+                assert p_b.byte_offset % METAL4_STRIDE_ALIGN_BYTES == 0
+                tiles_g, cin_g, v_stride_g, cout_g = struct.unpack_from(
+                    "<4I", params_blob, p_b.byte_offset
+                )
+                assert tiles_g > 0 and cin_g <= v_stride_g
+                assert 16 * tiles_g * v_stride_g * 2 <= v_reg.byte_length
+                assert 16 * tiles_g * cout_g * 2 <= m_reg.byte_length
+            elif op.entry_point == GRAIN_KERNEL_CONV_LAST_BLEND:
+                p_b = op.bindings[-1]
+                assert p_b.allocation_id == wino_params_alloc.id
+                assert p_b.byte_offset % METAL4_STRIDE_ALIGN_BYTES == 0
+                (
+                    h2,
+                    w2,
+                    h_out,
+                    w_out,
+                    h_in,
+                    _stride,
+                    out_mode,
+                    write_f32,
+                    _blend,
+                    y_s,
+                    y_e,
+                    y_hr_base,
+                    hr_rows,
+                    _p0,
+                    _p1,
+                    _p2,
+                ) = struct.unpack_from("<8If2Ii4I", params_blob, p_b.byte_offset)
+                assert (h2, w2, h_out, w_out, h_in, out_mode, write_f32) == (
+                    4 * plan.h_u,
+                    4 * plan.w_u,
+                    plan.output_height,
+                    plan.output_width,
+                    plan.input_height,
+                    0,
+                    0,
+                )
+                assert 0 < hr_rows <= plan.max_tail_rows
+                assert y_hr_base <= (y_s - 1 if y_s > 0 else 0)
+                assert y_hr_base + hr_rows >= min(h2, y_e + 1)
+
+        # 2. Verify FULL-FRAME strip coverage for RDB0 (all strips partition [0, h_u)),
+        # conv_body (partitions [0, tile_h_u)), conv_up1 (partitions [0, h_u)),
+        # and fused tail conv_last (partitions [0, output_height))!
+        rdb0_len = plan.num_rdb_strips * 5 * 3
+        rdb0_ops = dec.ops[2 : 2 + rdb0_len]
+        rdb0_y_spans: list[tuple[int, int]] = []
+        for s in range(plan.num_rdb_strips):
+            conv5_out = rdb0_ops[s * 15 + 4 * 3 + 2]
+            assert conv5_out.entry_point == GRAIN_KERNEL_WINO_OUT
+            out_fields = struct.unpack_from("<7Ii2I2f", params_blob, conv5_out.bindings[-1].byte_offset)
+            rdb0_y_spans.append((out_fields[8], out_fields[9]))
+        assert rdb0_y_spans[0][0] == 0 and rdb0_y_spans[-1][1] == plan.h_u
+        for (a_lo, a_hi), (b_lo, b_hi) in zip(rdb0_y_spans, rdb0_y_spans[1:]):
+            assert a_lo < a_hi == b_lo < b_hi
+
+        body_start = 2 + 69 * rdb0_len
+        body_ops = dec.ops[body_start : body_start + num_body_strips * 3]
+        body_ty_spans: list[tuple[int, int]] = []
+        for s in range(num_body_strips):
+            op_in = body_ops[3 * s]
+            in_f = struct.unpack_from("<11Ii", params_blob, op_in.bindings[2].byte_offset)
+            assert (in_f[4], in_f[5], in_f[6], in_f[10]) == (64, 64, 0, 0)
+            body_ty_spans.append((in_f[7], in_f[7] + in_f[8]))
+        assert body_ty_spans[0][0] == 0 and body_ty_spans[-1][1] == plan.tile_h_u
+        for (_, a_hi), (b_lo, _) in zip(body_ty_spans, body_ty_spans[1:]):
+            assert a_hi == b_lo
+
+        up1_start = body_start + num_body_strips * 3
+        up1_ops = dec.ops[up1_start : up1_start + num_up1_strips * 3]
+        up1_ty_spans: list[tuple[int, int]] = []
+        for s in range(num_up1_strips):
+            op_in = up1_ops[3 * s]
+            in_f = struct.unpack_from("<11Ii", params_blob, op_in.bindings[2].byte_offset)
+            assert (in_f[4], in_f[5], in_f[6], in_f[10]) == (64, 64, 0, 1)
+            up1_ty_spans.append((in_f[7], in_f[7] + in_f[8]))
+        assert up1_ty_spans[0][0] == 0 and up1_ty_spans[-1][1] == plan.h_u
+        for (_, a_hi), (b_lo, _) in zip(up1_ty_spans, up1_ty_spans[1:]):
+            assert a_hi == b_lo
+
+        tail_start = up1_start + num_up1_strips * 3 + 1  # +1 for lanczos4_h
+        tail_ops = dec.ops[tail_start:]
+        assert len(tail_ops) == plan.num_tail_strips * 7
+        tail_y_spans: list[tuple[int, int]] = []
+        for s in range(plan.num_tail_strips):
+            up2_in = tail_ops[s * 7 + 0]
+            hr_in = tail_ops[s * 7 + 3]
+            last_op = tail_ops[s * 7 + 6]
+            up2_f = struct.unpack_from("<11Ii", params_blob, up2_in.bindings[2].byte_offset)
+            hr_f = struct.unpack_from("<11Ii", params_blob, hr_in.bindings[2].byte_offset)
+            assert (up2_f[4], up2_f[5], up2_f[6], up2_f[10]) == (64, 64, 0, 1)
+            assert (hr_f[4], hr_f[5], hr_f[6], hr_f[10]) == (64, 64, 0, 0)
+            last_f = struct.unpack_from("<8If2Ii4I", params_blob, last_op.bindings[-1].byte_offset)
+            tail_y_spans.append((last_f[9], last_f[10]))
+        assert tail_y_spans[0][0] == 0 and tail_y_spans[-1][1] == plan.output_height
+        for (a_lo, a_hi), (b_lo, b_hi) in zip(tail_y_spans, tail_y_spans[1:]):
+            assert a_lo < a_hi == b_lo < b_hi
+        assert rdb_reg.byte_length == plan.rdb_dense_buf_bytes
+
+    # Spot-check strip 0 of bucket 0 RDB1 exact dense-concat producer->consumer chain
+    first_dec = decode_progs_all[0]
     first_plan = bucket_plans[0]
     slice32_aligned = (
         (first_plan.max_rdb_rows * first_plan.w_u * 32 * 2 + METAL4_STRIDE_ALIGN_BYTES - 1)
         // METAL4_STRIDE_ALIGN_BYTES
         * METAL4_STRIDE_ALIGN_BYTES
     )
-    # Op 0: input_to_rgb, Op 1: first_unshuffle, Ops 2..16: body.0.rdb1 conv1..conv5 (3 ops each)
-    rdb1_ops = first_dec.ops[2 : 2 + 5 * 3]
+    rdb1_s0_ops = first_dec.ops[2 : 2 + 5 * 3]
     written_slices: list[int] = []
     read_slices: list[int] = []
     v_labels: list[str] = []
     in_param_offsets: list[int] = []
     unpacked_in_triples: list[tuple[int, int, int]] = []
-    unpacked_gemm_quads: list[tuple[int, int, int, int]] = []
+    unpacked_gemm_cins: list[tuple[int, int, int]] = []
     for c in range(5):
-        op_in, op_gm, op_out = rdb1_ops[3 * c : 3 * c + 3]
-        assert op_in.entry_point == "grain_wino2d_in_f16"
-        assert op_out.entry_point == "grain_wino2d_out_f16"
+        op_in, op_gm, op_out = rdb1_s0_ops[3 * c : 3 * c + 3]
         v_labels.append(op_in.bindings[1].label)
-
-        # Unpack real 48-byte GrainWino2dInParams struct from persistent abi.wino2d_params
-        p_in_b = op_in.bindings[2]
-        assert p_in_b.allocation_id == wino_params_alloc.id
-        assert p_in_b.byte_offset % METAL4_STRIDE_ALIGN_BYTES == 0
-        in_param_offsets.append(p_in_b.byte_offset)
-        (
-            h_in,
-            w_in,
-            h_out,
-            w_out,
-            cin_in,
-            v_stride_in,
-            c_dst_off,
-            ty0,
-            strip_h,
-            tile_w,
-            upsample2x,
-            y_in_base,
-        ) = struct.unpack_from("<11Ii", params_blob, p_in_b.byte_offset)
-        assert (h_in, w_in, h_out, w_out) == (
-            first_plan.max_rdb_rows,
-            first_plan.w_u,
-            first_plan.h_u,
-            first_plan.w_u,
+        in_param_offsets.append(op_in.bindings[2].byte_offset)
+        in_f = struct.unpack_from("<11Ii", params_blob, op_in.bindings[2].byte_offset)
+        unpacked_in_triples.append((in_f[4], in_f[5], in_f[6]))
+        _t, cin_g, v_str_g, cout_g = struct.unpack_from(
+            "<4I", params_blob, op_gm.bindings[3].byte_offset
         )
-        assert (ty0, strip_h, tile_w, upsample2x, y_in_base) == (
-            0,
-            (first_plan.max_rdb_rows + 1) // 2,
-            first_plan.tile_w_u,
-            0,
-            0,
-        )
-        assert c_dst_off + cin_in <= v_stride_in
-        unpacked_in_triples.append((cin_in, v_stride_in, c_dst_off))
-
-        # Unpack real 16-byte GrainWino2dGemmParams struct from persistent abi.wino2d_params
-        p_gm_b = op_gm.bindings[3]
-        assert p_gm_b.allocation_id == wino_params_alloc.id
-        assert p_gm_b.byte_offset % METAL4_STRIDE_ALIGN_BYTES == 0
-        tiles_g, cin_g, v_stride_g, cout_g = struct.unpack_from(
-            "<4I", params_blob, p_gm_b.byte_offset
-        )
-        assert tiles_g == first_plan.max_rdb_tiles
-        assert cin_g <= v_stride_g
-        unpacked_gemm_quads.append((tiles_g, cin_g, v_stride_g, cout_g))
-
+        unpacked_gemm_cins.append((cin_g, v_str_g, cout_g))
         if c > 0:
             read_slices.append(op_in.bindings[0].byte_offset)
         if c < 4:
@@ -873,30 +1001,13 @@ def test_realesrgan_decode_scratch_offsets_distinct_and_non_overlapping() -> Non
         (32, 192, 128),
         (32, 192, 160),
     ]
-    assert unpacked_gemm_quads == [
-        (first_plan.max_rdb_tiles, 64, 192, 32),
-        (first_plan.max_rdb_tiles, 96, 192, 32),
-        (first_plan.max_rdb_tiles, 128, 192, 32),
-        (first_plan.max_rdb_tiles, 160, 192, 32),
-        (first_plan.max_rdb_tiles, 192, 192, 64),
+    assert unpacked_gemm_cins == [
+        (64, 192, 32),
+        (96, 192, 32),
+        (128, 192, 32),
+        (160, 192, 32),
+        (192, 192, 64),
     ]
-
-    # Verify packed binary GrainWino2dInParams for the 4 tail layers (conv_body, conv_up1, conv_up2, conv_hr)
-    tail_start = 2 + 69 * 5 * 3
-    tail_ops = first_dec.ops[tail_start : tail_start + 4 * 3]
-    tail_up2x_flags: list[int] = []
-    for t_idx in range(4):
-        op_in, op_gm, _op_out = tail_ops[3 * t_idx : 3 * t_idx + 3]
-        assert op_in.entry_point == "grain_wino2d_in_f16"
-        assert op_gm.entry_point == "grain_wino2d_gemm_n64_f16"
-        unpacked_in = struct.unpack_from("<11Ii", params_blob, op_in.bindings[2].byte_offset)
-        assert (unpacked_in[4], unpacked_in[5], unpacked_in[6]) == (64, 64, 0)
-        tail_up2x_flags.append(unpacked_in[10])
-        _t_tiles, t_cin, t_vstride, t_cout = struct.unpack_from(
-            "<4I", params_blob, op_gm.bindings[3].byte_offset
-        )
-        assert (t_cin, t_vstride, t_cout) == (64, 64, 64)
-    assert tail_up2x_flags == [0, 1, 1, 0]
 
     # Verify custom odd-unshuffled bucket (20x20 output -> 10x10 input -> 5x5 unshuffled)
     # builds cleanly through Contract-v4 with slice 4 strictly inside rdb_dense_buf.
@@ -921,7 +1032,14 @@ def test_realesrgan_decode_scratch_offsets_distinct_and_non_overlapping() -> Non
         <= odd_reg.byte_offset + odd_reg.byte_length
     )
 
-    # 1 VISION dispatch + 3 buckets * (1 + 1 + 349*3 + 1 + 1 = 1051) DECODE dispatches = 3154
-    assert checked_dispatches == 1 + 3 * 1051
-    # 3 buckets * 23 blocks * 3 RDBs * 4 dense-concat convs (conv2..conv5) = 828
-    assert checked_rdb_wino_in == 3 * 23 * 3 * 4
+    expected_total_dispatches = 1  # VISION
+    expected_total_rdb_wino_in = 0
+    for plan in bucket_plans:
+        nb = (plan.tile_h_u + plan.body_strip_tile_h - 1) // plan.body_strip_tile_h
+        nu1 = (plan.h_u + plan.up1_strip_tile_h - 1) // plan.up1_strip_tile_h
+        expected_total_dispatches += (
+            1 + 1 + 69 * plan.num_rdb_strips * 15 + nb * 3 + nu1 * 3 + 1 + plan.num_tail_strips * 7
+        )
+        expected_total_rdb_wino_in += 23 * 3 * plan.num_rdb_strips * 4
+    assert checked_dispatches == expected_total_dispatches
+    assert checked_rdb_wino_in == expected_total_rdb_wino_in
