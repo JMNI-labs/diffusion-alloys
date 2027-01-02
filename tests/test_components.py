@@ -390,7 +390,11 @@ def test_full_roadmap_registry_completeness_and_smelt_compatibility() -> None:
         assert recipe.rung == rung
         assert recipe.modality is modality
         assert recipe.iteration_bounds.default_steps == steps
-        if name in ("qwen_image_21_turbo", "qwen_image_21"):
+        if name == "qwen_image_21_turbo":
+            assert recipe.status is DiffusionRecipeStatus.EXPORTER_READY
+            assert recipe.is_implemented is True
+            assert recipe.implemented_module == "diffusion_alloys.recipes.qwen_image_21"
+        elif name == "qwen_image_21":
             assert recipe.status is DiffusionRecipeStatus.SPEC_ONLY
             assert recipe.is_implemented is True
             assert recipe.implemented_module == "diffusion_alloys.recipes.qwen_image_21"
