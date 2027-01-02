@@ -348,6 +348,15 @@ def plan_qwen_image_21_dit_weights(
     )
 
 
+def build_prepared_artifacts(*args, **kwargs):
+    """Forward to the Contract-v4 ``smelt`` exporter hook (keeps offline imports light)."""
+    from diffusion_alloys.recipes.qwen_image_21_exporter import (
+        build_prepared_artifacts as _impl,
+    )
+
+    return _impl(*args, **kwargs)
+
+
 __all__ = [
     "PlannedDitTensor",
     "QWEN21_AXES_DIMS_ROPE",
@@ -366,6 +375,7 @@ __all__ = [
     "QWEN21_VAE_OUT_CHANNELS",
     "QWEN21_VAE_SCALE_FACTOR",
     "QwenImage21ExportPlan",
+    "build_prepared_artifacts",
     "build_qwen21_3d_pos_ids",
     "build_qwen21_inv_freq",
     "plan_qwen_image_21_dit_weights",
