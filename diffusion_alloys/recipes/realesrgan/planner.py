@@ -15,6 +15,7 @@ inside :func:`build_realesrgan_prepared_artifacts`.
 from __future__ import annotations
 
 import math
+import struct
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -555,7 +556,10 @@ def plan_realesrgan_x2plus(
     v_channels_rdb = nf + 4 * gc  # 192
     body64_bytes = h_u * w_u * nf * 2
     in_rgb_bytes = height * width * geometry.in_channels * 4
-    rdb_dense_buf_bytes = max_rdb_rows * w_u * v_channels_rdb * 2
+    # 4 distinct 128 B-aligned 32-channel intermediate slices (rdb_x1..rdb_x4) per RDB;
+    # sizing each slice with align_up guarantees slice 4 never overruns even on odd custom dims.
+    rdb_slice32_bytes = align_up(max_rdb_rows * w_u * gc * 2, METAL4_STRIDE_ALIGN_BYTES)
+    rdb_dense_buf_bytes = 4 * rdb_slice32_bytes
     up1_buf_bytes = (2 * h_u) * (2 * w_u) * nf * 2
     up2_strip_buf_bytes = max_tail_rows * w2 * nf * 2
     hr_strip_buf_bytes = max_tail_rows * w2 * nf * 2
@@ -899,6 +903,138 @@ def build_realesrgan_prepared_artifacts(
         alignment=STATE_ROW_ALIGN_BYTES,
     )
 
+    # Pack real grain#69 GrainWino2dInParams (48 B, <11Ii) and GrainWino2dGemmParams
+    # (16 B, <4I) structs at distinct 128 B-aligned offsets inside a persistent
+    # parameter buffer (`abi.wino2d_params`), so every RDB conv1..conv5 carries its
+    # exact (Cin, V_stride=192, c_dst_off) and every tail layer carries its exact
+    # (Cin=64, V_stride=64, c_dst_off=0, upsample2x) in the materialized binary payload.
+    wino_params_buf = bytearray()
+    wino_in_param_offsets: dict[tuple[int, str], int] = {}
+    wino_gemm_param_offsets: dict[tuple[int, str], int] = {}
+
+    def _pack_param_slot(raw: bytes) -> int:
+        off = len(wino_params_buf)
+        wino_params_buf.extend(raw)
+        pad = align_up(len(raw), METAL4_STRIDE_ALIGN_BYTES) - len(raw)
+        if pad:
+            wino_params_buf.extend(b"\x00" * pad)
+        return off
+
+    v_stride_rdb = geometry.num_feat + 4 * geometry.num_grow_ch  # 192
+    for b_idx, (_bucket, ws_plan) in enumerate(bucket_plans):
+        rdb_strip_h_tiles = (ws_plan.max_rdb_rows + 1) // 2
+        rdb_tiles_b = ws_plan.max_rdb_tiles
+        for conv_idx, (cin, cout) in enumerate(geometry.rdb_channel_pairs):
+            wino_in_ch = geometry.num_feat if conv_idx == 0 else geometry.num_grow_ch
+            c_dst_off = 0 if conv_idx == 0 else (cin - geometry.num_grow_ch)
+            in_key = (b_idx, f"rdb.conv{conv_idx + 1}")
+            wino_in_param_offsets[in_key] = _pack_param_slot(
+                struct.pack(
+                    "<11Ii",
+                    ws_plan.max_rdb_rows,  # H_in
+                    ws_plan.w_u,           # W_in
+                    ws_plan.h_u,           # H_out
+                    ws_plan.w_u,           # W_out
+                    wino_in_ch,            # Cin (64 for conv1, 32 for conv2..5)
+                    v_stride_rdb,          # V_stride (192)
+                    c_dst_off,             # c_dst_off (0, 64, 96, 128, 160)
+                    0,                     # ty0
+                    rdb_strip_h_tiles,     # strip_h
+                    ws_plan.tile_w_u,      # tile_w
+                    0,                     # upsample2x
+                    0,                     # y_in_base
+                )
+            )
+            wino_gemm_param_offsets[in_key] = _pack_param_slot(
+                struct.pack(
+                    "<4I",
+                    rdb_tiles_b,   # tiles
+                    cin,           # Cin (64, 96, 128, 160, 192)
+                    v_stride_rdb,  # V_stride (192)
+                    cout,          # Cout (32, 32, 32, 32, 64)
+                )
+            )
+
+        tail_param_specs: tuple[tuple[str, int, int, int, int, int, int, int, int], ...] = (
+            (
+                "conv_body",
+                ws_plan.h_u,
+                ws_plan.w_u,
+                ws_plan.h_u,
+                ws_plan.w_u,
+                (ws_plan.h_u + 1) // 2,
+                ws_plan.tile_w_u,
+                0,
+                ws_plan.tiles_u,
+            ),
+            (
+                "conv_up1",
+                ws_plan.h_u,
+                ws_plan.w_u,
+                2 * ws_plan.h_u,
+                2 * ws_plan.w_u,
+                ws_plan.h_u,
+                ws_plan.w_u,
+                1,
+                ws_plan.h_u * ws_plan.w_u,
+            ),
+            (
+                "conv_up2",
+                2 * ws_plan.h_u,
+                2 * ws_plan.w_u,
+                4 * ws_plan.h_u,
+                4 * ws_plan.w_u,
+                (ws_plan.max_tail_rows + 1) // 2,
+                2 * ws_plan.w_u,
+                1,
+                ws_plan.max_tail_tiles,
+            ),
+            (
+                "conv_hr",
+                ws_plan.max_tail_rows,
+                4 * ws_plan.w_u,
+                4 * ws_plan.h_u,
+                4 * ws_plan.w_u,
+                (ws_plan.max_tail_rows + 1) // 2,
+                2 * ws_plan.w_u,
+                0,
+                ws_plan.max_tail_tiles,
+            ),
+        )
+        for prefix, h_in_t, w_in_t, h_out_t, w_out_t, strip_h_t, tile_w_t, up2x, tiles_t in tail_param_specs:
+            t_key = (b_idx, prefix)
+            wino_in_param_offsets[t_key] = _pack_param_slot(
+                struct.pack(
+                    "<11Ii",
+                    h_in_t,
+                    w_in_t,
+                    h_out_t,
+                    w_out_t,
+                    geometry.num_feat,  # Cin (64)
+                    geometry.num_feat,  # V_stride (64)
+                    0,                  # c_dst_off (0)
+                    0,                  # ty0
+                    strip_h_t,          # strip_h
+                    tile_w_t,           # tile_w
+                    up2x,               # upsample2x
+                    0,                  # y_in_base
+                )
+            )
+            wino_gemm_param_offsets[t_key] = _pack_param_slot(
+                struct.pack(
+                    "<4I",
+                    tiles_t,
+                    geometry.num_feat,  # Cin (64)
+                    geometry.num_feat,  # V_stride (64)
+                    geometry.num_feat,  # Cout (64)
+                )
+            )
+
+    wino_params_total = align_up(max(INGOT_PAGE_ALIGN_BYTES, len(wino_params_buf)), INGOT_PAGE_ALIGN_BYTES)
+    if len(wino_params_buf) < wino_params_total:
+        wino_params_buf.extend(b"\x00" * (wino_params_total - len(wino_params_buf)))
+    wino_params_bytes = bytes(wino_params_buf)
+
     # CoreStorage allocations: single resident weight slab (0 tiered slabs!).
     slab_layout = compute_realesrgan_slab_layout(geometry)
     storage = CoreStorage(rank=0)
@@ -907,6 +1043,11 @@ def build_realesrgan_prepared_artifacts(
         "weights.realesrgan_x2plus_wino2d_f16",
         weight_slab_bytes,
         dtype="fp16",
+    )
+    wino_params_alloc = storage.allocate_persistent(
+        "abi.wino2d_params",
+        len(wino_params_bytes),
+        dtype="u8",
     )
     scalars_alloc = storage.allocate_retained(
         "abi.scalars",
@@ -1121,7 +1262,8 @@ def build_realesrgan_prepared_artifacts(
         wino_out_tg = (4, 32, 1)
         rdb_tiles = ws_plan.max_rdb_tiles
         # Each RDB uses incremental channel-offset Winograd input transforms into
-        # `wino_v` (stride V_stride = nf + 4*gc = 192, via GrainWino2dInParams.c_v_offset):
+        # `wino_v` (stride V_stride = nf + 4*gc = 192, via GrainWino2dInParams.c_dst_off
+        # packed into persistent `abi.wino2d_params`):
         #   conv1 transforms `rdb_in` (64ch) -> wino_v[0:64], writes x1 (32ch) -> rdb_x1
         #   conv2 transforms `rdb_x1` (32ch) -> wino_v[64:96], writes x2 (32ch) -> rdb_x2
         #   conv3 transforms `rdb_x2` (32ch) -> wino_v[96:128], writes x3 (32ch) -> rdb_x3
@@ -1162,6 +1304,7 @@ def build_realesrgan_prepared_artifacts(
                         wino_in_ch = geometry.num_grow_ch  # 32 (incremental append)
                         v_ch_start = cin - geometry.num_grow_ch
                     v_ch_end = v_ch_start + wino_in_ch
+                    rdb_param_key = (b_idx, f"rdb.conv{conv_idx + 1}")
                     dec_rec.dispatch(
                         GRAIN_WINO2D_LIBRARY,
                         GRAIN_KERNEL_WINO_IN,
@@ -1178,7 +1321,10 @@ def build_realesrgan_prepared_artifacts(
                                 label=f"wino_v[{v_ch_start}:{v_ch_end}]",
                             ),
                             SymbolicArgBinding.buffer(
-                                2, scalars_alloc.id, 256, label="wino_in_params"
+                                2,
+                                wino_params_alloc.id,
+                                wino_in_param_offsets[rdb_param_key],
+                                label=f"wino_in_params:c{wino_in_ch}@v{v_ch_start}/{v_stride_rdb}",
                             ),
                         ),
                     )
@@ -1207,7 +1353,10 @@ def build_realesrgan_prepared_artifacts(
                                 2, scratch_alloc.id, sc.m_buf_offset, label="wino_m"
                             ),
                             SymbolicArgBinding.buffer(
-                                3, scalars_alloc.id, 384, label="wino_gemm_params"
+                                3,
+                                wino_params_alloc.id,
+                                wino_gemm_param_offsets[rdb_param_key],
+                                label=f"wino_gemm_params:c{cin}x{cout}/v{v_stride_rdb}",
                             ),
                         ),
                     )
@@ -1281,6 +1430,7 @@ def build_realesrgan_prepared_artifacts(
             ),
         )
         for prefix, tiles_s, tail_in, tail_res1, tail_out in tail_layers:
+            tail_param_key = (b_idx, prefix)
             dec_rec.dispatch(
                 GRAIN_WINO2D_LIBRARY,
                 GRAIN_KERNEL_WINO_IN,
@@ -1291,7 +1441,12 @@ def build_realesrgan_prepared_artifacts(
                     SymbolicArgBinding.buffer(
                         1, scratch_alloc.id, sc.v_buf_offset, label="wino_v"
                     ),
-                    SymbolicArgBinding.buffer(2, scalars_alloc.id, 256, label="wino_in_params"),
+                    SymbolicArgBinding.buffer(
+                        2,
+                        wino_params_alloc.id,
+                        wino_in_param_offsets[tail_param_key],
+                        label=f"wino_in_params:{prefix}",
+                    ),
                 ),
             )
             wino_u_name = f"{prefix}.wino_u"
@@ -1313,7 +1468,12 @@ def build_realesrgan_prepared_artifacts(
                     SymbolicArgBinding.buffer(
                         2, scratch_alloc.id, sc.m_buf_offset, label="wino_m"
                     ),
-                    SymbolicArgBinding.buffer(3, scalars_alloc.id, 384, label="wino_gemm_params"),
+                    SymbolicArgBinding.buffer(
+                        3,
+                        wino_params_alloc.id,
+                        wino_gemm_param_offsets[tail_param_key],
+                        label=f"wino_gemm_params:{prefix}",
+                    ),
                 ),
             )
             bias_name = f"{prefix}.bias"
@@ -1495,7 +1655,9 @@ def build_realesrgan_prepared_artifacts(
     )
     contract.validate(storage)
 
-    weight_payloads: dict[str, bytes] = {}
+    weight_payloads: dict[str, bytes] = {
+        wino_params_alloc.name: wino_params_bytes,
+    }
     if checkpoint_path is not None:
         from diffusion_alloys.recipes.realesrgan.exporter import pack_realesrgan_x2plus_slab
 

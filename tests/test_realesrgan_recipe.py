@@ -366,7 +366,7 @@ def test_planner_workspace_and_bucket_math() -> None:
     assert plan_720p.max_rdb_rows == 68
     assert plan_720p.num_rdb_strips == 6
     assert plan_720p.feat_skip_bytes == 360 * 640 * 64 * 2
-    assert plan_720p.rdb_dense_buf_bytes == 68 * 640 * 192 * 2
+    assert plan_720p.rdb_dense_buf_bytes == 4 * (68 * 640 * 32 * 2)
     assert "out_rgb8" not in {r.name for r in plan_720p.scratch_layout.regions}
     assert plan_720p.up1_buf_bytes == 720 * 1280 * 64 * 2
     assert plan_720p.lanczos_blend == pytest.approx(0.0)
@@ -398,6 +398,24 @@ def test_planner_workspace_and_bucket_math() -> None:
     assert plan_odd.padded_width == 128 and plan_odd.padded_height == 74
     assert plan_odd.w_u == 64 and plan_odd.h_u == 37
     assert plan_odd.output_width == 254 and plan_odd.output_height == 146
+
+    # Odd unshuffled dimensions (10x10 input -> 5x5 unshuffled): single 32ch slice
+    # 5 * 5 * 32 * 2 = 1600 B is NOT 128 B-aligned (1600 % 128 == 64), so rdb_dense_buf
+    # must reserve 4 * align_up(1600, 128) = 4 * 1664 = 6656 B to keep slice 4 in bounds.
+    plan_odd_u = plan_realesrgan_x2plus(10, 10)
+    assert plan_odd_u.w_u == 5 and plan_odd_u.h_u == 5
+    raw_slice = plan_odd_u.max_rdb_rows * plan_odd_u.w_u * 32 * 2
+    assert raw_slice == 1600
+    assert raw_slice % METAL4_STRIDE_ALIGN_BYTES != 0
+    aligned_slice = (
+        (raw_slice + METAL4_STRIDE_ALIGN_BYTES - 1)
+        // METAL4_STRIDE_ALIGN_BYTES
+        * METAL4_STRIDE_ALIGN_BYTES
+    )
+    assert aligned_slice == 1664
+    assert plan_odd_u.rdb_dense_buf_bytes == 4 * aligned_slice
+    rdb_reg = next(r for r in plan_odd_u.scratch_layout.regions if r.name == "rdb_dense_buf")
+    assert 3 * aligned_slice + raw_slice <= rdb_reg.byte_length
 
 
 # ---------------------------------------------------------------------------
@@ -752,10 +770,14 @@ def test_realesrgan_decode_scratch_offsets_distinct_and_non_overlapping() -> Non
                 checked_rdb_wino_in += 1
             checked_dispatches += 1
 
-    # Verify exact dense-concat producer->consumer slice chain for an RDB (all 5 convs):
-    # conv1..conv4 write 4 distinct contiguous 128 B-aligned 32ch slices (rdb_x1..rdb_x4)
-    # inside rdb_dense_buf, conv2..conv5 read the exact preceding slice, and incremental
-    # wino_in appends cover wino_v[0:64], [64:96], [96:128], [128:160], [160:192].
+    # Verify exact dense-concat producer->consumer slice chain AND packed binary ABI
+    # structs (GrainWino2dInParams <11Ii and GrainWino2dGemmParams <4I) in
+    # `artifacts.weight_payloads["abi.wino2d_params"]` for all 5 RDB convs and all 4 tail layers.
+    wino_params_alloc = artifacts.storage.by_name("abi.wino2d_params")
+    assert "abi.wino2d_params" in artifacts.weight_payloads
+    params_blob = artifacts.weight_payloads["abi.wino2d_params"]
+    assert len(params_blob) == wino_params_alloc.nbytes
+
     first_dec = next(
         p for p in artifacts.catalog.programs if p.signature.kind == ProgramKind.DIFFUSION_DECODE
     )
@@ -770,17 +792,69 @@ def test_realesrgan_decode_scratch_offsets_distinct_and_non_overlapping() -> Non
     written_slices: list[int] = []
     read_slices: list[int] = []
     v_labels: list[str] = []
+    in_param_offsets: list[int] = []
+    unpacked_in_triples: list[tuple[int, int, int]] = []
+    unpacked_gemm_quads: list[tuple[int, int, int, int]] = []
     for c in range(5):
-        op_in, _op_gm, op_out = rdb1_ops[3 * c : 3 * c + 3]
+        op_in, op_gm, op_out = rdb1_ops[3 * c : 3 * c + 3]
         assert op_in.entry_point == "grain_wino2d_in_f16"
         assert op_out.entry_point == "grain_wino2d_out_f16"
         v_labels.append(op_in.bindings[1].label)
+
+        # Unpack real 48-byte GrainWino2dInParams struct from persistent abi.wino2d_params
+        p_in_b = op_in.bindings[2]
+        assert p_in_b.allocation_id == wino_params_alloc.id
+        assert p_in_b.byte_offset % METAL4_STRIDE_ALIGN_BYTES == 0
+        in_param_offsets.append(p_in_b.byte_offset)
+        (
+            h_in,
+            w_in,
+            h_out,
+            w_out,
+            cin_in,
+            v_stride_in,
+            c_dst_off,
+            ty0,
+            strip_h,
+            tile_w,
+            upsample2x,
+            y_in_base,
+        ) = struct.unpack_from("<11Ii", params_blob, p_in_b.byte_offset)
+        assert (h_in, w_in, h_out, w_out) == (
+            first_plan.max_rdb_rows,
+            first_plan.w_u,
+            first_plan.h_u,
+            first_plan.w_u,
+        )
+        assert (ty0, strip_h, tile_w, upsample2x, y_in_base) == (
+            0,
+            (first_plan.max_rdb_rows + 1) // 2,
+            first_plan.tile_w_u,
+            0,
+            0,
+        )
+        assert c_dst_off + cin_in <= v_stride_in
+        unpacked_in_triples.append((cin_in, v_stride_in, c_dst_off))
+
+        # Unpack real 16-byte GrainWino2dGemmParams struct from persistent abi.wino2d_params
+        p_gm_b = op_gm.bindings[3]
+        assert p_gm_b.allocation_id == wino_params_alloc.id
+        assert p_gm_b.byte_offset % METAL4_STRIDE_ALIGN_BYTES == 0
+        tiles_g, cin_g, v_stride_g, cout_g = struct.unpack_from(
+            "<4I", params_blob, p_gm_b.byte_offset
+        )
+        assert tiles_g == first_plan.max_rdb_tiles
+        assert cin_g <= v_stride_g
+        unpacked_gemm_quads.append((tiles_g, cin_g, v_stride_g, cout_g))
+
         if c > 0:
             read_slices.append(op_in.bindings[0].byte_offset)
         if c < 4:
             dst_b = [b for b in op_out.bindings if b.allocation_id == scratch_alloc.id][-1]
             written_slices.append(dst_b.byte_offset)
+
     assert len(set(written_slices)) == 4
+    assert len(set(in_param_offsets)) == 5
     assert written_slices == [
         first_plan.scratch_layout.rdb_dense_buf_offset + k * slice32_aligned for k in range(4)
     ]
@@ -792,6 +866,60 @@ def test_realesrgan_decode_scratch_offsets_distinct_and_non_overlapping() -> Non
         "wino_v[128:160]",
         "wino_v[160:192]",
     ]
+    assert unpacked_in_triples == [
+        (64, 192, 0),
+        (32, 192, 64),
+        (32, 192, 96),
+        (32, 192, 128),
+        (32, 192, 160),
+    ]
+    assert unpacked_gemm_quads == [
+        (first_plan.max_rdb_tiles, 64, 192, 32),
+        (first_plan.max_rdb_tiles, 96, 192, 32),
+        (first_plan.max_rdb_tiles, 128, 192, 32),
+        (first_plan.max_rdb_tiles, 160, 192, 32),
+        (first_plan.max_rdb_tiles, 192, 192, 64),
+    ]
+
+    # Verify packed binary GrainWino2dInParams for the 4 tail layers (conv_body, conv_up1, conv_up2, conv_hr)
+    tail_start = 2 + 69 * 5 * 3
+    tail_ops = first_dec.ops[tail_start : tail_start + 4 * 3]
+    tail_up2x_flags: list[int] = []
+    for t_idx in range(4):
+        op_in, op_gm, _op_out = tail_ops[3 * t_idx : 3 * t_idx + 3]
+        assert op_in.entry_point == "grain_wino2d_in_f16"
+        assert op_gm.entry_point == "grain_wino2d_gemm_n64_f16"
+        unpacked_in = struct.unpack_from("<11Ii", params_blob, op_in.bindings[2].byte_offset)
+        assert (unpacked_in[4], unpacked_in[5], unpacked_in[6]) == (64, 64, 0)
+        tail_up2x_flags.append(unpacked_in[10])
+        _t_tiles, t_cin, t_vstride, t_cout = struct.unpack_from(
+            "<4I", params_blob, op_gm.bindings[3].byte_offset
+        )
+        assert (t_cin, t_vstride, t_cout) == (64, 64, 64)
+    assert tail_up2x_flags == [0, 1, 1, 0]
+
+    # Verify custom odd-unshuffled bucket (20x20 output -> 10x10 input -> 5x5 unshuffled)
+    # builds cleanly through Contract-v4 with slice 4 strictly inside rdb_dense_buf.
+    from diffusion_alloys.recipes._types import ResolutionBucket
+
+    odd_artifacts = build_realesrgan_prepared_artifacts(
+        arm_name="wino2d_f16",
+        buckets=(ResolutionBucket(width=20, height=20, frames=1, label="odd-10x10"),),
+    )
+    odd_plan = plan_realesrgan_x2plus(10, 10)
+    odd_reg = next(r for r in odd_plan.scratch_layout.regions if r.name == "rdb_dense_buf")
+    odd_dec = next(
+        p for p in odd_artifacts.catalog.programs if p.signature.kind == ProgramKind.DIFFUSION_DECODE
+    )
+    odd_scratch_alloc = odd_artifacts.storage.by_name("scratch.realesrgan_workspace")
+    odd_conv5_in = odd_dec.ops[2 + 4 * 3]
+    odd_slice4_off = odd_conv5_in.bindings[0].byte_offset
+    assert odd_conv5_in.bindings[0].allocation_id == odd_scratch_alloc.id
+    assert odd_slice4_off % METAL4_STRIDE_ALIGN_BYTES == 0
+    assert (
+        odd_slice4_off + odd_plan.max_rdb_rows * odd_plan.w_u * 32 * 2
+        <= odd_reg.byte_offset + odd_reg.byte_length
+    )
 
     # 1 VISION dispatch + 3 buckets * (1 + 1 + 349*3 + 1 + 1 = 1051) DECODE dispatches = 3154
     assert checked_dispatches == 1 + 3 * 1051
