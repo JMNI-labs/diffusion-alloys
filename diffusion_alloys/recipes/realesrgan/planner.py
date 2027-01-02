@@ -357,14 +357,13 @@ class RealEsrganScratchLayout:
     feat_rrdb_offset: int
     feat_rdb_a_offset: int
     feat_rdb_b_offset: int
-    tmp32_buf_offset: int
+    rdb_dense_buf_offset: int
     up1_buf_offset: int
     up2_strip_buf_offset: int
     hr_strip_buf_offset: int
     v_buf_offset: int
     m_buf_offset: int
     lanczos_tmp_offset: int
-    out_rgb8_offset: int
     total_bytes: int
     regions: tuple[RealEsrganScratchRegion, ...]
 
@@ -408,7 +407,7 @@ class RealEsrganWorkspacePlan:
     feat_rrdb_bytes: int
     feat_rdb_a_bytes: int
     feat_rdb_b_bytes: int
-    tmp32_buf_bytes: int
+    rdb_dense_buf_bytes: int
     up1_buf_bytes: int
     up2_strip_buf_bytes: int
     hr_strip_buf_bytes: int
@@ -459,7 +458,7 @@ class RealEsrganWorkspacePlan:
                 "feat_rrdb_bytes": self.feat_rrdb_bytes,
                 "feat_rdb_a_bytes": self.feat_rdb_a_bytes,
                 "feat_rdb_b_bytes": self.feat_rdb_b_bytes,
-                "tmp32_buf_bytes": self.tmp32_buf_bytes,
+                "rdb_dense_buf_bytes": self.rdb_dense_buf_bytes,
                 "up1_buf_bytes": self.up1_buf_bytes,
                 "up2_strip_buf_bytes": self.up2_strip_buf_bytes,
                 "hr_strip_buf_bytes": self.hr_strip_buf_bytes,
@@ -494,7 +493,7 @@ def plan_realesrgan_x2plus(
     - Reflect-pad odd input dimensions to even ``(H_p, W_p)``, then ``pixel_unshuffle(2)``
       to ``(H_u, W_u) = (H_p // 2, W_p // 2)``.
     - Per-RDB horizontal strip tiling with exact ``+/-4`` halo rows (ping-pong
-      ``feat_rrdb`` / ``feat_rdb_a`` / ``feat_rdb_b`` + strip-local ``tmp32_buf``).
+      ``feat_rrdb`` / ``feat_rdb_a`` / ``feat_rdb_b`` + strip-local 192-ch ``rdb_dense_buf``).
     - Fused strip-tiled upsample tail (``conv_up2 -> conv_hr -> conv_last``) with
       exact ``+/-2`` halo rows eliminating full-frame 4x feature buffers.
     """
@@ -556,7 +555,7 @@ def plan_realesrgan_x2plus(
     v_channels_rdb = nf + 4 * gc  # 192
     body64_bytes = h_u * w_u * nf * 2
     in_rgb_bytes = height * width * geometry.in_channels * 4
-    tmp32_buf_bytes = max_rdb_rows * w_u * gc * 2
+    rdb_dense_buf_bytes = max_rdb_rows * w_u * v_channels_rdb * 2
     up1_buf_bytes = (2 * h_u) * (2 * w_u) * nf * 2
     up2_strip_buf_bytes = max_tail_rows * w2 * nf * 2
     hr_strip_buf_bytes = max_tail_rows * w2 * nf * 2
@@ -599,14 +598,13 @@ def plan_realesrgan_x2plus(
         feat_rrdb_offset=_alloc_scratch("feat_rrdb", body64_bytes),
         feat_rdb_a_offset=_alloc_scratch("feat_rdb_a", body64_bytes),
         feat_rdb_b_offset=_alloc_scratch("feat_rdb_b", body64_bytes),
-        tmp32_buf_offset=_alloc_scratch("tmp32_buf", tmp32_buf_bytes),
+        rdb_dense_buf_offset=_alloc_scratch("rdb_dense_buf", rdb_dense_buf_bytes),
         up1_buf_offset=_alloc_scratch("up1_buf", up1_buf_bytes),
         up2_strip_buf_offset=_alloc_scratch("up2_strip_buf", up2_strip_buf_bytes),
         hr_strip_buf_offset=_alloc_scratch("hr_strip_buf", hr_strip_buf_bytes),
         v_buf_offset=_alloc_scratch("wino_v", v_buf_bytes),
         m_buf_offset=_alloc_scratch("wino_m", m_buf_bytes),
         lanczos_tmp_offset=_alloc_scratch("lanczos_tmp", lanczos_tmp_reserved_bytes),
-        out_rgb8_offset=_alloc_scratch("out_rgb8", out_rgb8_bytes),
         total_bytes=align_up(sc_cursor, INGOT_PAGE_ALIGN_BYTES),
         regions=tuple(scratch_regions),
     )
@@ -614,14 +612,13 @@ def plan_realesrgan_x2plus(
     total_workspace_bytes = (
         in_rgb_bytes
         + 4 * body64_bytes  # feat_skip, feat_rrdb, feat_rdb_a, feat_rdb_b
-        + tmp32_buf_bytes
+        + rdb_dense_buf_bytes
         + up1_buf_bytes
         + up2_strip_buf_bytes
         + hr_strip_buf_bytes
         + v_buf_bytes
         + m_buf_bytes
         + lanczos_tmp_bytes
-        + out_rgb8_bytes
     )
     weight_slab_bytes = geometry.total_slab_bytes()
     total_resident_bytes = total_workspace_bytes + weight_slab_bytes
@@ -722,7 +719,7 @@ def plan_realesrgan_x2plus(
         feat_rrdb_bytes=body64_bytes,
         feat_rdb_a_bytes=body64_bytes,
         feat_rdb_b_bytes=body64_bytes,
-        tmp32_buf_bytes=tmp32_buf_bytes,
+        rdb_dense_buf_bytes=rdb_dense_buf_bytes,
         up1_buf_bytes=up1_buf_bytes,
         up2_strip_buf_bytes=up2_strip_buf_bytes,
         hr_strip_buf_bytes=hr_strip_buf_bytes,
@@ -1140,7 +1137,7 @@ def build_realesrgan_prepared_artifacts(
                 for conv_idx, (cin, cout) in enumerate(geometry.rdb_channel_pairs):
                     prefix = f"body.{blk}.rdb{rdb}.conv{conv_idx + 1}"
                     src_off, src_label = (
-                        rdb_in if conv_idx == 0 else (sc.tmp32_buf_offset, "tmp32_buf")
+                        rdb_in if conv_idx == 0 else (sc.rdb_dense_buf_offset, "rdb_dense_buf")
                     )
                     dec_rec.dispatch(
                         GRAIN_WINO2D_LIBRARY,
@@ -1217,7 +1214,7 @@ def build_realesrgan_prepared_artifacts(
                             )
                         dst_off, dst_label = rdb_out
                     else:
-                        dst_off, dst_label = sc.tmp32_buf_offset, "tmp32_buf"
+                        dst_off, dst_label = sc.rdb_dense_buf_offset, "rdb_dense_buf"
                     out_bindings.append(
                         SymbolicArgBinding.buffer(4, scratch_alloc.id, dst_off, label=dst_label)
                     )

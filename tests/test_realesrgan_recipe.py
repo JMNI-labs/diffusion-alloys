@@ -366,7 +366,8 @@ def test_planner_workspace_and_bucket_math() -> None:
     assert plan_720p.max_rdb_rows == 68
     assert plan_720p.num_rdb_strips == 6
     assert plan_720p.feat_skip_bytes == 360 * 640 * 64 * 2
-    assert plan_720p.tmp32_buf_bytes == 68 * 640 * 32 * 2
+    assert plan_720p.rdb_dense_buf_bytes == 68 * 640 * 192 * 2
+    assert "out_rgb8" not in {r.name for r in plan_720p.scratch_layout.regions}
     assert plan_720p.up1_buf_bytes == 720 * 1280 * 64 * 2
     assert plan_720p.lanczos_blend == pytest.approx(0.0)
     assert plan_720p.lanczos_tmp_bytes == 0
@@ -690,10 +691,13 @@ def test_realesrgan_decode_scratch_offsets_distinct_and_non_overlapping() -> Non
     scratch_alloc = artifacts.storage.by_name("scratch.realesrgan_workspace")
 
     # Verify planned scratch regions are 128 B-aligned, pairwise non-overlapping, and in-bounds
+    bucket_plans = []
     for bucket in REALESRGAN_X2PLUS_RECIPE.resolution_buckets:
         plan = plan_realesrgan_x2plus(bucket.width // 2, bucket.height // 2)
+        bucket_plans.append(plan)
         sc = plan.scratch_layout
         assert sc.total_bytes <= scratch_alloc.nbytes
+        assert "out_rgb8" not in {r.name for r in sc.regions}
         prev_end = 0
         for reg in sc.regions:
             assert reg.byte_offset % METAL4_STRIDE_ALIGN_BYTES == 0
@@ -702,11 +706,18 @@ def test_realesrgan_decode_scratch_offsets_distinct_and_non_overlapping() -> Non
             prev_end = reg.byte_offset + reg.aligned_byte_length
 
     # Verify NO dispatch in any VISION or DIFFUSION_DECODE program binds two scratch slots
-    # (in particular input and output) to the same scratch offset, and every binding is labeled.
+    # (in particular input and output) to the same scratch offset, every binding is labeled,
+    # and every RDB Winograd input-transform source span (Cin up to 192) fits inside its region.
     checked_dispatches = 0
+    checked_rdb_wino_in = 0
+    decode_idx = 0
     for prog in artifacts.catalog.programs:
         if prog.signature.kind not in (ProgramKind.VISION, ProgramKind.DIFFUSION_DECODE):
             continue
+        plan = bucket_plans[decode_idx] if prog.signature.kind == ProgramKind.DIFFUSION_DECODE else None
+        if prog.signature.kind == ProgramKind.DIFFUSION_DECODE:
+            decode_idx += 1
+        regions_by_name = {r.name: r for r in plan.scratch_layout.regions} if plan else {}
         for op in prog.ops:
             scratch_bindings = [
                 b for b in op.bindings if b.allocation_id == scratch_alloc.id
@@ -717,9 +728,24 @@ def test_realesrgan_decode_scratch_offsets_distinct_and_non_overlapping() -> Non
                 assert 0 <= b.byte_offset < scratch_alloc.nbytes
             assert len(offsets) == len(set(offsets)), (
                 f"Aliased scratch offsets in {prog.name} op#{op.op_index} "
-                f"({op.entry_point}): {[(b.slot, b.byte_offset, b.label) for b in scratch_bindings]}"
+                f"({op.entry_point}): {[(b.arg_index, b.byte_offset, b.label) for b in scratch_bindings]}"
             )
+            if (
+                prog.signature.kind == ProgramKind.DIFFUSION_DECODE
+                and op.entry_point == "grain_wino2d_in_f16"
+                and plan is not None
+                and scratch_bindings[0].label == "rdb_dense_buf"
+            ):
+                src_b = scratch_bindings[0]
+                reg = regions_by_name["rdb_dense_buf"]
+                cin_bound = op.grid[0] * 32
+                required_span = plan.max_rdb_rows * plan.w_u * cin_bound * 2
+                assert src_b.byte_offset == reg.byte_offset
+                assert src_b.byte_offset + required_span <= reg.byte_offset + reg.byte_length
+                checked_rdb_wino_in += 1
             checked_dispatches += 1
 
     # 1 VISION dispatch + 3 buckets * (1 + 1 + 349*3 + 1 + 1 = 1051) DECODE dispatches = 3154
     assert checked_dispatches == 1 + 3 * 1051
+    # 3 buckets * 23 blocks * 3 RDBs * 4 dense-concat convs (conv2..conv5) = 828
+    assert checked_rdb_wino_in == 3 * 23 * 3 * 4
