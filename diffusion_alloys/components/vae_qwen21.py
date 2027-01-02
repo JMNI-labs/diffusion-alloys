@@ -76,20 +76,29 @@ def align_up_elems(n: int, align: int = BF16_ROW_ALIGN_ELEMS) -> int:
 
 @dataclass(frozen=True, slots=True)
 class Qwen21VaeConfig:
-    """Geometry for ``AutoencoderKLQwenImage21`` decoder."""
+    """Geometry for ``AutoencoderKLQwenImage21`` encoder + decoder."""
 
     decoder_base_dim: int = 144
+    encoder_base_dim: int = 96
     z_dim: int = 64
+    in_channels: int = 4
     out_channels: int = 4
     dim_mult: tuple[int, ...] = (1, 2, 4, 8, 8)
     num_res_blocks: int = 2
     temperal_upsample: tuple[bool, ...] = (True, True, True, False)
+    temperal_downsample: tuple[bool, ...] | None = None
     is_residual: bool = True
     scale_factor_spatial: int = 16
     rms_eps: float = 1e-12
 
     def __post_init__(self) -> None:
-        if self.decoder_base_dim <= 0 or self.z_dim <= 0 or self.out_channels not in (3, 4):
+        if (
+            self.decoder_base_dim <= 0
+            or self.encoder_base_dim <= 0
+            or self.z_dim <= 0
+            or self.in_channels not in (3, 4)
+            or self.out_channels not in (3, 4)
+        ):
             raise ValueError(f"Invalid Qwen21VaeConfig dims: {self}")
         if len(self.dim_mult) < 2:
             raise ValueError("dim_mult must have at least 2 entries")
@@ -99,6 +108,17 @@ class Qwen21VaeConfig:
                 f"temperal_upsample length ({len(self.temperal_upsample)}) must equal "
                 f"len(dim_mult) - 1 ({expected_ups})"
             )
+        td = (
+            tuple(reversed(self.temperal_upsample))
+            if self.temperal_downsample is None
+            else tuple(self.temperal_downsample)
+        )
+        if len(td) != expected_ups:
+            raise ValueError(
+                f"temperal_downsample length ({len(td)}) must equal "
+                f"len(dim_mult) - 1 ({expected_ups})"
+            )
+        object.__setattr__(self, "temperal_downsample", td)
         if self.scale_factor_spatial != (1 << expected_ups):
             raise ValueError(
                 f"scale_factor_spatial ({self.scale_factor_spatial}) must equal "
@@ -109,6 +129,11 @@ class Qwen21VaeConfig:
     def decoder_dims(self) -> tuple[int, ...]:
         """Exact channel ladder ``[dims[0], ..., dims[-1]]`` matching ``QwenImage21Decoder3d``."""
         return tuple(self.decoder_base_dim * u for u in (self.dim_mult[-1], *reversed(self.dim_mult)))
+
+    @property
+    def encoder_dims(self) -> tuple[int, ...]:
+        """Exact channel ladder ``[dims[0], ..., dims[-1]]`` matching ``QwenImage21Encoder3d``."""
+        return tuple(self.encoder_base_dim * u for u in (1, *self.dim_mult))
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,6 +250,101 @@ def plan_qwen21_vae_decoder_weights(
     # 4. decoder.norm_out + decoder.conv_out
     _add_norm("decoder.norm_out", dims[-1])
     _add_conv("decoder.conv_out", c.out_channels, dims[-1], 3, 3)
+
+    total_raw = sum(t.packed_bytes for t in tensors)
+    return Qwen21VaeDecoderPlan(
+        config=c,
+        compact_mode=cm,
+        tensors=tuple(tensors),
+        conv_count=conv_count,
+        total_raw_bytes=total_raw,
+    )
+
+
+def plan_qwen21_vae_encoder_weights(
+    cfg: Qwen21VaeConfig | None = None,
+    *,
+    compact_mode: CompactMode | str = CompactMode.AUTO,
+) -> Qwen21VaeDecoderPlan:
+    """Enumerate every encoder + ``quant_conv`` tensor in ``AutoencoderKLQwenImage21`` (single-frame T=1)."""
+    c = cfg or Qwen21VaeConfig()
+    cm = CompactMode(compact_mode) if not isinstance(compact_mode, CompactMode) else compact_mode
+    bf16_choice = resolve_tensor_codec("vae", "bf16", cm)
+    dims = c.encoder_dims
+
+    tensors: list[PlannedVaeTensor] = []
+    conv_count = 0
+
+    def _add_conv(prefix: str, c_out: int, c_in: int, kh: int, kw: int) -> None:
+        nonlocal conv_count
+        conv_count += 1
+        k_flat = c_in * kh * kw
+        k_aligned = align_up_elems(k_flat, BF16_ROW_ALIGN_ELEMS)
+        tensors.append(
+            PlannedVaeTensor(
+                key=f"{prefix}.weight",
+                kind="conv2d",
+                source_shape=(c_out, c_in, kh, kw),
+                packed_shape=(c_out, k_aligned),
+                dtype="bf16",
+                codec=bf16_choice.codec,
+            )
+        )
+        tensors.append(
+            PlannedVaeTensor(
+                key=f"{prefix}.bias",
+                kind="bias",
+                source_shape=(c_out,),
+                packed_shape=(c_out,),
+                dtype="fp32",
+                codec=CODEC_RAW,
+            )
+        )
+
+    def _add_norm(prefix: str, channels: int) -> None:
+        tensors.append(
+            PlannedVaeTensor(
+                key=f"{prefix}.gamma",
+                kind="norm_gamma",
+                source_shape=(channels,),
+                packed_shape=(channels,),
+                dtype="fp32",
+                codec=CODEC_RAW,
+            )
+        )
+
+    def _add_resblock(prefix: str, in_dim: int, out_dim: int) -> None:
+        _add_norm(f"{prefix}.norm1", in_dim)
+        _add_conv(f"{prefix}.conv1", out_dim, in_dim, 3, 3)
+        _add_norm(f"{prefix}.norm2", out_dim)
+        _add_conv(f"{prefix}.conv2", out_dim, out_dim, 3, 3)
+        if in_dim != out_dim:
+            _add_conv(f"{prefix}.conv_shortcut", out_dim, in_dim, 1, 1)
+
+    # 1. encoder.conv_in
+    _add_conv("encoder.conv_in", dims[0], c.in_channels, 3, 3)
+
+    # 2. encoder.down_blocks (len(dim_mult) blocks, num_res_blocks resnets each + optional stride-2 downsampler)
+    for i, (in_dim, out_dim) in enumerate(zip(dims[:-1], dims[1:])):
+        cur_in = in_dim
+        for r in range(c.num_res_blocks):
+            _add_resblock(f"encoder.down_blocks.{i}.resnets.{r}", cur_in, out_dim)
+            cur_in = out_dim
+        down_flag = i != len(c.dim_mult) - 1
+        if down_flag:
+            _add_conv(f"encoder.down_blocks.{i}.downsampler.resample.1", out_dim, out_dim, 3, 3)
+
+    # 3. encoder.mid_block
+    _add_resblock("encoder.mid_block.resnets.0", dims[-1], dims[-1])
+    _add_norm("encoder.mid_block.attentions.0.norm", dims[-1])
+    _add_conv("encoder.mid_block.attentions.0.to_qkv", 3 * dims[-1], dims[-1], 1, 1)
+    _add_conv("encoder.mid_block.attentions.0.proj", dims[-1], dims[-1], 1, 1)
+    _add_resblock("encoder.mid_block.resnets.1", dims[-1], dims[-1])
+
+    # 4. encoder.norm_out + encoder.conv_out + quant_conv
+    _add_norm("encoder.norm_out", dims[-1])
+    _add_conv("encoder.conv_out", 2 * c.z_dim, dims[-1], 3, 3)
+    _add_conv("quant_conv", 2 * c.z_dim, 2 * c.z_dim, 1, 1)
 
     total_raw = sum(t.packed_bytes for t in tensors)
     return Qwen21VaeDecoderPlan(
@@ -497,6 +617,189 @@ def vae_decoder_forward_fp64(
     )
     x = np.clip(x, -1.0, 1.0)
     return x, vae_pack_rgba8_u8(x)
+
+
+def vae_pack_latents_fp64(
+    latents_nchw: NDArray[np.floating],
+    *,
+    latents_mean: tuple[float, ...] | NDArray[np.floating] = QWEN21_VAE_LATENTS_MEAN,
+    latents_std: tuple[float, ...] | NDArray[np.floating] = QWEN21_VAE_LATENTS_STD,
+) -> NDArray[np.float64]:
+    """Normalize raw VAE posterior mean ``[B, C, H, W]`` via ``(z - mean) / std``."""
+    z = np.asarray(latents_nchw, dtype=np.float64)
+    if z.ndim != 4:
+        raise ValueError(f"Expected 4D NCHW latents, got shape {z.shape}")
+    c = z.shape[1]
+    mean = np.asarray(latents_mean, dtype=np.float64).reshape(1, c, 1, 1)
+    std = np.asarray(latents_std, dtype=np.float64).reshape(1, c, 1, 1)
+    return (z - mean) / std
+
+
+def vae_avg_down3d_2d_fp64(
+    x_nchw: NDArray[np.floating],
+    *,
+    out_channels: int,
+    factor_t: int,
+    factor_s: int,
+) -> NDArray[np.float64]:
+    """Exact single-frame (``T=1``) ``QwenImage21AvgDown3D`` residual downsampling shortcut.
+
+    Matches ``F.pad(x, (0,0,0,0, factor_t-1, 0))`` + ``view`` + ``permute(0,1,3,5,7,2,4,6)``
+    + ``view(B, out_channels, group_size, ...)`` + ``mean(dim=2)`` bit-for-bit.
+    """
+    x = np.asarray(x_nchw, dtype=np.float64)
+    b, c_in, h_in, w_in = x.shape
+    if (h_in % factor_s) != 0 or (w_in % factor_s) != 0:
+        raise ValueError(f"H ({h_in}) and W ({w_in}) must be divisible by factor_s ({factor_s})")
+    total_factor = factor_t * factor_s * factor_s
+    if (c_in * total_factor) % out_channels != 0:
+        raise ValueError(
+            f"c_in ({c_in}) * factor ({total_factor}) must be divisible by out_channels ({out_channels})"
+        )
+    group_size = (c_in * total_factor) // out_channels
+    h_out = h_in // factor_s
+    w_out = w_in // factor_s
+    out = np.zeros((b, out_channels, h_out, w_out), dtype=np.float64)
+    t_real = factor_t - 1
+    s2 = factor_s * factor_s
+    inv_g = 1.0 / float(group_size)
+    for c_out in range(out_channels):
+        acc = np.zeros((b, h_out, w_out), dtype=np.float64)
+        for g in range(group_size):
+            k = c_out * group_size + g
+            sw = k % factor_s
+            sh = (k // factor_s) % factor_s
+            t_idx = (k // s2) % factor_t
+            if t_idx == t_real:
+                src_c = k // total_factor
+                acc += x[:, src_c, sh::factor_s, sw::factor_s]
+        out[:, c_out, :, :] = acc * inv_g
+    return out
+
+
+def vae_downsample_conv2d_fp64(
+    x_nchw: NDArray[np.floating],
+    weight_oihw: NDArray[np.floating],
+    bias: NDArray[np.floating] | None = None,
+) -> NDArray[np.float64]:
+    """Exact ``ZeroPad2d((0, 1, 0, 1))`` + ``Conv2d(3x3, stride=2)`` matching ``QwenImage21Resample``."""
+    x = np.asarray(x_nchw, dtype=np.float64)
+    w = np.asarray(weight_oihw, dtype=np.float64)
+    if w.ndim == 5 and w.shape[2] == 1:
+        w = w[:, :, 0, :, :]
+    b, c_in, h_in, w_in = x.shape
+    c_out, c_in_w, kh, kw = w.shape
+    if c_in != c_in_w or kh != 3 or kw != 3:
+        raise ValueError(f"Expected 3x3 conv with c_in={c_in}, got weight shape {w.shape}")
+    if (h_in % 2) != 0 or (w_in % 2) != 0:
+        raise ValueError(f"Downsample conv requires even H ({h_in}) and W ({w_in})")
+    h_out = h_in // 2
+    w_out = w_in // 2
+    # ZeroPad2d((left=0, right=1, top=0, bottom=1))
+    x_pad = np.pad(x, ((0, 0), (0, 0), (0, 1), (0, 1)), mode="constant")
+    cols = np.empty((b, h_out, w_out, c_in, 3, 3), dtype=np.float64)
+    for ih in range(3):
+        for iw in range(3):
+            cols[:, :, :, :, ih, iw] = np.transpose(
+                x_pad[:, :, ih : ih + 2 * h_out : 2, iw : iw + 2 * w_out : 2], (0, 2, 3, 1)
+            )
+    col_mat = cols.reshape(b * h_out * w_out, c_in * 9)
+    w_mat = w.reshape(c_out, c_in * 9)
+    y_mat = col_mat @ w_mat.T
+    if bias is not None:
+        y_mat = y_mat + np.asarray(bias, dtype=np.float64)[np.newaxis, :]
+    return np.transpose(y_mat.reshape(b, h_out, w_out, c_out), (0, 3, 1, 2))
+
+
+def vae_encoder_forward_fp64(
+    rgba_nchw: NDArray[np.floating],
+    weights: Mapping[str, NDArray[np.floating]],
+    cfg: Qwen21VaeConfig | None = None,
+    *,
+    normalize_stats: bool = True,
+    latents_mean: tuple[float, ...] | NDArray[np.floating] | None = None,
+    latents_std: tuple[float, ...] | NDArray[np.floating] | None = None,
+) -> NDArray[np.float64]:
+    """Run exact end-to-end ``AutoencoderKLQwenImage21`` single-frame encode (``argmax`` mean) in FP64.
+
+    Takes ``[B, in_channels, H, W]`` in ``[-1, 1]`` and returns ``[B, z_dim, H//16, W//16]``
+    normalized latents ``(mean - latents_mean) / latents_std`` when ``normalize_stats=True``.
+    """
+    c = cfg or Qwen21VaeConfig()
+    dims = c.encoder_dims
+    x = np.asarray(rgba_nchw, dtype=np.float64)
+    if x.ndim != 4 or x.shape[1] != c.in_channels:
+        raise ValueError(f"Expected [B, {c.in_channels}, H, W], got shape {x.shape}")
+
+    def _run_resblock(x_in: NDArray[np.float64], prefix: str, in_d: int, out_d: int) -> NDArray[np.float64]:
+        if in_d != out_d:
+            h = vae_im2col_conv2d_fp64(
+                x_in,
+                weights[f"{prefix}.conv_shortcut.weight"],
+                weights.get(f"{prefix}.conv_shortcut.bias"),
+                pad=0,
+            )
+        else:
+            h = x_in
+        y = vae_rmsnorm_2d_fp64(x_in, weights[f"{prefix}.norm1.gamma"], apply_silu=True, eps=c.rms_eps)
+        y = vae_im2col_conv2d_fp64(y, weights[f"{prefix}.conv1.weight"], weights.get(f"{prefix}.conv1.bias"), pad=1)
+        y = vae_rmsnorm_2d_fp64(y, weights[f"{prefix}.norm2.gamma"], apply_silu=True, eps=c.rms_eps)
+        y = vae_im2col_conv2d_fp64(y, weights[f"{prefix}.conv2.weight"], weights.get(f"{prefix}.conv2.bias"), pad=1)
+        return y + h
+
+    # 1. conv_in
+    x = vae_im2col_conv2d_fp64(
+        x, weights["encoder.conv_in.weight"], weights.get("encoder.conv_in.bias"), pad=1
+    )
+
+    # 2. down_blocks
+    for i, (in_dim, out_dim) in enumerate(zip(dims[:-1], dims[1:])):
+        x_copy = x
+        cur_in = in_dim
+        for r in range(c.num_res_blocks):
+            x = _run_resblock(x, f"encoder.down_blocks.{i}.resnets.{r}", cur_in, out_dim)
+            cur_in = out_dim
+        down_flag = i != len(c.dim_mult) - 1
+        if down_flag:
+            x = vae_downsample_conv2d_fp64(
+                x,
+                weights[f"encoder.down_blocks.{i}.downsampler.resample.1.weight"],
+                weights.get(f"encoder.down_blocks.{i}.downsampler.resample.1.bias"),
+            )
+        if c.is_residual:
+            factor_t = 2 if (down_flag and c.temperal_downsample[i]) else 1
+            factor_s = 2 if down_flag else 1
+            x = x + vae_avg_down3d_2d_fp64(
+                x_copy, out_channels=out_dim, factor_t=factor_t, factor_s=factor_s
+            )
+
+    # 3. mid_block
+    x = _run_resblock(x, "encoder.mid_block.resnets.0", dims[-1], dims[-1])
+    x = vae_mid_attention_fp64(
+        x,
+        weights["encoder.mid_block.attentions.0.norm.gamma"],
+        weights["encoder.mid_block.attentions.0.to_qkv.weight"],
+        weights.get("encoder.mid_block.attentions.0.to_qkv.bias"),
+        weights["encoder.mid_block.attentions.0.proj.weight"],
+        weights.get("encoder.mid_block.attentions.0.proj.bias"),
+        eps=c.rms_eps,
+    )
+    x = _run_resblock(x, "encoder.mid_block.resnets.1", dims[-1], dims[-1])
+
+    # 4. norm_out -> conv_out -> quant_conv -> posterior mean (first z_dim channels)
+    x = vae_rmsnorm_2d_fp64(x, weights["encoder.norm_out.gamma"], apply_silu=True, eps=c.rms_eps)
+    x = vae_im2col_conv2d_fp64(
+        x, weights["encoder.conv_out.weight"], weights.get("encoder.conv_out.bias"), pad=1
+    )
+    x = vae_im2col_conv2d_fp64(
+        x, weights["quant_conv.weight"], weights.get("quant_conv.bias"), pad=0
+    )
+    mean = x[:, : c.z_dim, :, :]
+    if normalize_stats:
+        mean_v = latents_mean if latents_mean is not None else QWEN21_VAE_LATENTS_MEAN[: c.z_dim]
+        std_v = latents_std if latents_std is not None else QWEN21_VAE_LATENTS_STD[: c.z_dim]
+        mean = vae_pack_latents_fp64(mean, latents_mean=mean_v, latents_std=std_v)
+    return mean
 
 
 VAE_IM2COL_STRIP_ROWS: int = 128
@@ -985,11 +1288,16 @@ __all__ = [
     "align_up_elems",
     "pack_conv2d_weight_for_im2col_bf16",
     "plan_qwen21_vae_decoder_weights",
+    "plan_qwen21_vae_encoder_weights",
     "record_qwen21_vae_decode_program",
+    "vae_avg_down3d_2d_fp64",
     "vae_decoder_forward_fp64",
+    "vae_downsample_conv2d_fp64",
     "vae_dup_up2x_2d_fp64",
+    "vae_encoder_forward_fp64",
     "vae_im2col_conv2d_fp64",
     "vae_mid_attention_fp64",
+    "vae_pack_latents_fp64",
     "vae_pack_rgba8_u8",
     "vae_rmsnorm_2d_fp64",
     "vae_unpack_latents_fp64",

@@ -65,12 +65,24 @@ from diffusion_alloys.components.vae_qwen21 import (
     pack_conv2d_weight_for_im2col_bf16,
     plan_qwen21_vae_decoder_weights,
 )
+from diffusion_alloys.components.vit_qwen3vl import Qwen3VlVisionConfig
 from diffusion_alloys.recipes.qwen_image_21 import (
     QWEN21_AXES_DIMS_ROPE,
     QWEN21_NORM_EPS,
     QWEN21_TURBO_SAMPLE_SIGMAS,
     build_qwen21_inv_freq,
     plan_qwen_image_21_dit_weights,
+)
+from diffusion_alloys.recipes.qwen_image_21_edit_metal4 import (
+    QWEN21_EDIT_KERNEL_SPECS,
+    QWEN21_EDIT_MSL,
+    QWEN21_IMAGE1_TAG_TOKEN_IDS,
+    QWEN21_IMAGE_PAD_TOKEN_ID,
+    QWEN21_MROPE_SECTIONS,
+    compute_vision_scratch_layout,
+    pack_qwen21_vae_encoder_arena,
+    pack_qwen3vl_vit_arena,
+    record_qwen21_vision_program,
 )
 from diffusion_alloys.recipes.qwen_image_21_exporter import (
     DEFAULT_QWEN21_BUCKETS,
@@ -1104,7 +1116,11 @@ def _inline_grain_includes(source_utf8: str, include_root: Path) -> str:
     return _expand(source_utf8)
 
 
-def collect_qwen21_kernel_sources(grain_root: str | Path) -> tuple[list[dict[str, Any]], dict[str, int]]:
+def collect_qwen21_kernel_sources(
+    grain_root: str | Path,
+    *,
+    include_edit_kernels: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Build ``kernel_sources`` for ``superalloy_crucible.compile_mtl4_archive`` & pipeline index map."""
     groot = Path(grain_root)
     inc_root = (groot / "include").resolve()
@@ -1142,6 +1158,21 @@ def collect_qwen21_kernel_sources(grain_root: str | Path) -> tuple[list[dict[str
                 "support_icb": False,
             }
         )
+
+    if include_edit_kernels:
+        edit_inlined = _inline_grain_includes(QWEN21_EDIT_MSL, inc_root)
+        for fn_name, req_tx in QWEN21_EDIT_KERNEL_SPECS:
+            pipe_idx[fn_name] = len(sources)
+            sources.append(
+                {
+                    "name": fn_name,
+                    "label": fn_name,
+                    "source_utf8": edit_inlined,
+                    "include_dir": None,
+                    "req_threads_x": req_tx,
+                    "support_icb": False,
+                }
+            )
 
     return sources, pipe_idx
 
@@ -1249,6 +1280,9 @@ class ExecutableIngotBuildConfig:
     height: int | None = None
     buckets: tuple[tuple[int, int], ...] = DEFAULT_QWEN21_BUCKETS
     fuse_dit_pre_quant: bool = True
+    enable_editing: bool = True
+    vision: Qwen3VlVisionConfig = Qwen3VlVisionConfig()
+    max_vision_patches: int = 4096
     sigmas: tuple[float, ...] = QWEN21_TURBO_SAMPLE_SIGMAS
     prefix_tokens: tuple[int, ...] = QWEN21_PREFIX_TOKEN_IDS
     suffix_tokens: tuple[int, ...] = QWEN21_SUFFIX_TOKEN_IDS
@@ -1285,6 +1319,8 @@ def build_qwen21_executable_artifacts(
     from smelt.preparation.contract import (
         CacheGeometryContract,
         FrontendContract,
+        ImageLayoutKind,
+        ImagePreprocessorKind,
         RebuildManifest,
         ServingContractSpec,
         VocabContract,
@@ -1306,6 +1342,7 @@ def build_qwen21_executable_artifacts(
         bind_diffusion_seed,
         bind_diffusion_step_count,
         bind_diffusion_step_index,
+        bind_image_feature_slot,
         bind_media_output_bytes,
         expected_visual_output_bytes,
     )
@@ -1514,6 +1551,7 @@ def build_qwen21_executable_artifacts(
     dit_g["inv_freq"] = ar_dit_g.append(build_qwen21_inv_freq(ecfg.axes_dims_rope).astype("<f4").tobytes())
     dit_g["sigmas"] = ar_dit_g.append(np.array([*ecfg.sigmas, 0.0], dtype="<f4").tobytes())
     dit_g["prefix_toks"] = ar_dit_g.append(np.array(ecfg.prefix_tokens, dtype="<i4").tobytes())
+    dit_g["img_tag_toks"] = ar_dit_g.append(np.array(QWEN21_IMAGE1_TAG_TOKEN_IDS, dtype="<i4").tobytes())
     dit_g["suffix_toks"] = ar_dit_g.append(np.array(ecfg.suffix_tokens, dtype="<i4").tobytes())
     dit_g["vae_mean"] = ar_dit_g.append(
         np.array(QWEN21_VAE_LATENTS_MEAN[: mcfg.latent_channels], dtype="<f4").tobytes()
@@ -1602,51 +1640,115 @@ def build_qwen21_executable_artifacts(
     del ar_vae
     gc.collect()
 
+    # Optional Arenas 7 & 8 (editing): weights.vision_vit + weights.vae_encoder
+    enable_edit = bool(ecfg.enable_editing)
+    vcfg = ecfg.vision
+    max_patches = int(ecfg.max_vision_patches) if enable_edit else 0
+    max_vis_toks = (max_patches // (vcfg.spatial_merge_size * vcfg.spatial_merge_size)) if enable_edit else 0
+    vit_bytes = b""
+    vit_offs: dict[str, Any] = {}
+    vae_enc_bytes = b""
+    vae_enc_offs: dict[str, int] = {}
+    if enable_edit:
+        if max_patches < 4 or (max_patches % 4) != 0:
+            raise ValueError(f"max_vision_patches must be a positive multiple of 4, got {max_patches}")
+        if vcfg.out_hidden_size != mcfg.text_hidden_size:
+            raise ValueError(
+                f"vision.out_hidden_size ({vcfg.out_hidden_size}) must equal text_hidden_size ({mcfg.text_hidden_size})"
+            )
+        vit_bytes, vit_offs = pack_qwen3vl_vit_arena(
+            vcfg,
+            lambda k, shp, is_n: _get_te(k, shp, is_norm=is_n),
+            ArenaBuilder,
+        )
+        vae_enc_bytes, vae_enc_offs = pack_qwen21_vae_encoder_arena(
+            mcfg.vae,
+            _get_vae,
+            ArenaBuilder,
+        )
+        gc.collect()
+
     # ------------------------------------------------------------------
     # 2. Size STATE_ROWS, abi.media_out, and ScratchArena to max across buckets
     # ------------------------------------------------------------------
+    s_vlm = s_txt + max_vis_toks
+    s_prefix = s_txt + max_patches
+    num_rt_slots = 26 if enable_edit else 16
+
     max_s_img = max(
         (w // mcfg.vae_scale_factor) * (h // mcfg.vae_scale_factor) for (w, h) in bucket_pairs
     )
     max_lat_elems = max_s_img * mcfg.latent_channels
-    prefix_kv_per_layer = s_txt * mcfg.dit_hidden_size * 2
-    state_regions = (
+    prefix_kv_per_layer = s_prefix * mcfg.dit_hidden_size * 2
+    state_region_list: list[StateRegionSpec] = [
         StateRegionSpec("latent_f32", max_lat_elems * 4, "fp32", "FP32 latent accumulator"),
         StateRegionSpec("latent_bf16", max_lat_elems * 2, "bf16", "BF16 latent mirror"),
         StateRegionSpec("prefix_kv_k", mcfg.dit_num_layers * prefix_kv_per_layer, "bf16", "Prefix K cache"),
         StateRegionSpec("prefix_kv_v", mcfg.dit_num_layers * prefix_kv_per_layer, "bf16", "Prefix V cache"),
-        StateRegionSpec("pos_3d_txt", s_txt * 3 * 4, "i32", "Dynamic 3D text RoPE coordinates"),
+        StateRegionSpec("pos_3d_txt", s_prefix * 3 * 4, "i32", "Dynamic 3D prefix RoPE coordinates"),
         StateRegionSpec("pos_3d_img", max_s_img * 3 * 4, "i32", "Dynamic 3D image RoPE coordinates"),
         StateRegionSpec("cur_mod", 5 * mcfg.dit_hidden_size * 2, "bf16", "Active step modulation + norm_out"),
-        StateRegionSpec("step_meta", 256, "u32", "[total_len, prefix_len, S_kv, S_img]"),
-        StateRegionSpec("runtime_params", 16 * PARAM_SLOT_BYTES, "u8", "Dynamic GPU-patched Grain*Params"),
+        StateRegionSpec("step_meta", 256, "u32", "[vlm_len, prefix_len, S_kv, S_img, V, S_ref, len_before, len_after, txt_dit_len]"),
+        StateRegionSpec("runtime_params", num_rt_slots * PARAM_SLOT_BYTES, "u8", "Dynamic GPU-patched Grain*Params"),
+    ]
+    if enable_edit:
+        ds_cnt = max(1, len(vcfg.deepstack_visual_indexes))
+        state_region_list.extend(
+            [
+                StateRegionSpec(
+                    "vision_features",
+                    max_vis_toks * mcfg.text_hidden_size * 2,
+                    "bf16",
+                    "Merged Qwen3-VL ViT visual embeddings",
+                ),
+                StateRegionSpec(
+                    "vision_deepstack",
+                    ds_cnt * max_vis_toks * mcfg.text_hidden_size * 2,
+                    "bf16",
+                    "DeepStack multi-scale visual features",
+                ),
+                StateRegionSpec(
+                    "ref_latents",
+                    max_patches * mcfg.latent_channels * 2,
+                    "bf16",
+                    "Normalized VAE-encoded reference image latents",
+                ),
+            ]
+        )
+    state_layout = build_diffusion_state_layout(
+        tuple(state_region_list), max_active=1, alignment=STATE_ROW_ALIGN_BYTES
     )
-    state_layout = build_diffusion_state_layout(state_regions, max_active=1, alignment=STATE_ROW_ALIGN_BYTES)
 
     # ENCODE scratch (shared across buckets)
     te_qkv_dim = mcfg.text_hidden_size + 2 * kv_dim_te
     te_max_k = max(mcfg.text_hidden_size, mcfg.text_ffn_size)
     enc_full_toks = 0
-    enc_pos_1d = align_up(s_txt * 4, 256)
-    enc_te_hid = enc_pos_1d + align_up(s_txt * 4, 256)
-    enc_te_norm = enc_te_hid + align_up(s_txt * mcfg.text_hidden_size * 2, 256)
-    enc_te_xq = enc_te_norm + align_up(s_txt * mcfg.text_hidden_size * 2, 256)
-    enc_te_asc = enc_te_xq + align_up(s_txt * te_max_k * 1, 256)
-    enc_te_qkv = enc_te_asc + align_up(s_txt * max(1, te_max_k // 128) * 4, 256)
-    enc_te_attn = enc_te_qkv + align_up(s_txt * te_qkv_dim * 2, 256)
-    enc_te_gu = enc_te_attn + align_up(s_txt * mcfg.text_hidden_size * 2, 256)
-    enc_te_sw = enc_te_gu + align_up(s_txt * 2 * mcfg.text_ffn_size * 2, 256)
-    enc_te_br = enc_te_sw + align_up(s_txt * mcfg.text_ffn_size * 2, 256)
-    enc_dit_hid = enc_te_br + align_up(s_txt * mcfg.text_hidden_size * 2, 256)
-    enc_dit_norm = enc_dit_hid + align_up(s_txt * mcfg.dit_hidden_size * 2, 256)
-    enc_dit_xq = enc_dit_norm + align_up(s_txt * mcfg.dit_hidden_size * 2, 256)
-    enc_dit_asc = enc_dit_xq + align_up(s_txt * mcfg.dit_ffn_size * 1, 256)
-    enc_dit_qkv = enc_dit_asc + align_up(s_txt * max(1, mcfg.dit_ffn_size // 128) * 4, 256)
-    enc_dit_attn = enc_dit_qkv + align_up(s_txt * 3 * mcfg.dit_hidden_size * 2, 256)
-    enc_dit_gu = enc_dit_attn + align_up(s_txt * mcfg.dit_hidden_size * 2, 256)
-    enc_dit_sw = enc_dit_gu + align_up(s_txt * 2 * mcfg.dit_ffn_size * 2, 256)
-    enc_dit_br = enc_dit_sw + align_up(s_txt * mcfg.dit_ffn_size * 2, 256)
-    enc_scratch_end = enc_dit_br + align_up(s_txt * mcfg.dit_hidden_size * 2, 256)
+    enc_pos_1d = align_up(s_vlm * 4, 256)
+    enc_te_hid = enc_pos_1d + align_up(s_vlm * (12 if enable_edit else 4), 256)
+    enc_te_norm = enc_te_hid + align_up(s_vlm * mcfg.text_hidden_size * 2, 256)
+    enc_te_xq = enc_te_norm + align_up(s_vlm * mcfg.text_hidden_size * 2, 256)
+    enc_te_asc = enc_te_xq + align_up(s_vlm * te_max_k * 1, 256)
+    enc_te_qkv = enc_te_asc + align_up(s_vlm * max(1, te_max_k // 128) * 4, 256)
+    enc_te_attn = enc_te_qkv + align_up(s_vlm * te_qkv_dim * 2, 256)
+    enc_te_gu = enc_te_attn + align_up(s_vlm * mcfg.text_hidden_size * 2, 256)
+    enc_te_sw = enc_te_gu + align_up(s_vlm * 2 * mcfg.text_ffn_size * 2, 256)
+    enc_te_br = enc_te_sw + align_up(s_vlm * mcfg.text_ffn_size * 2, 256)
+    enc_dit_hid = enc_te_br + align_up(s_vlm * mcfg.text_hidden_size * 2, 256)
+    enc_dit_norm = enc_dit_hid + align_up(s_prefix * mcfg.dit_hidden_size * 2, 256)
+    enc_dit_xq = enc_dit_norm + align_up(s_prefix * mcfg.dit_hidden_size * 2, 256)
+    enc_dit_asc = enc_dit_xq + align_up(s_prefix * mcfg.dit_ffn_size * 1, 256)
+    enc_dit_qkv = enc_dit_asc + align_up(s_prefix * max(1, mcfg.dit_ffn_size // 128) * 4, 256)
+    enc_dit_attn = enc_dit_qkv + align_up(s_prefix * 3 * mcfg.dit_hidden_size * 2, 256)
+    enc_dit_gu = enc_dit_attn + align_up(s_prefix * mcfg.dit_hidden_size * 2, 256)
+    enc_dit_sw = enc_dit_gu + align_up(s_prefix * 2 * mcfg.dit_ffn_size * 2, 256)
+    enc_dit_br = enc_dit_sw + align_up(s_prefix * mcfg.dit_ffn_size * 2, 256)
+    enc_scratch_end = enc_dit_br + align_up(s_prefix * mcfg.dit_hidden_size * 2, 256)
+
+    vis_scratch = (
+        compute_vision_scratch_layout(vcfg, mcfg.vae, max_patches)
+        if enable_edit
+        else {"vision_scratch_end": 0}
+    )
 
     vae_strip_max_h = 128
     vdims = mcfg.vae.decoder_dims
@@ -1655,7 +1757,7 @@ def build_qwen21_executable_artifacts(
         lat_h = h_px // mcfg.vae_scale_factor
         lat_w = w_px // mcfg.vae_scale_factor
         s_img = lat_h * lat_w
-        s_kv_max = s_txt + s_img
+        s_kv_max = s_prefix + s_img
 
         den_hid = 0
         den_norm = den_hid + align_up(s_img * mcfg.dit_hidden_size * 2, 256)
@@ -1717,7 +1819,11 @@ def build_qwen21_executable_artifacts(
 
     bucket_scratches = [_compute_bucket_scratch(w, h) for (w, h) in bucket_pairs]
     peak_scratch = align_up(
-        max(enc_scratch_end, *(max(bs["den_end"], bs["dec_end"]) for bs in bucket_scratches)),
+        max(
+            enc_scratch_end,
+            vis_scratch["vision_scratch_end"],
+            *(max(bs["den_end"], bs["dec_end"]) for bs in bucket_scratches),
+        ),
         INGOT_PAGE_ALIGN,
     )
     max_vis_bytes = max(
@@ -1742,10 +1848,22 @@ def build_qwen21_executable_artifacts(
     a_dit_g = storage.allocate_persistent("weights.dit_globals", len(dit_g_bytes))
     a_dit_b = storage.allocate_persistent("weights.dit_blocks", len(dit_b_bytes))
     a_vae = storage.allocate_persistent("weights.vae_decoder", len(vae_bytes))
+    a_vit_w = storage.allocate_persistent("weights.vision_vit", len(vit_bytes)) if enable_edit else None
+    a_vae_enc_w = storage.allocate_persistent("weights.vae_encoder", len(vae_enc_bytes)) if enable_edit else None
     ar_params = ArenaBuilder(align=PARAM_SLOT_BYTES)
 
     a_scalars = storage.allocate_retained("abi.scalars", nbytes=max(4096, 256 + s_txt * 4), alignment=256)
     a_media_out = storage.allocate_retained("abi.media_out", nbytes=align_up(max_vis_bytes, 256), alignment=256)
+    a_image_tensor = (
+        storage.allocate_retained(
+            "abi.image_tensor",
+            nbytes=align_up(max_patches * vcfg.patch_flat_dim * 4, 256),
+            alignment=256,
+        )
+        if enable_edit
+        else None
+    )
+    a_grid_thw = storage.allocate_retained("abi.vision_grid_thw", nbytes=256, alignment=256) if enable_edit else None
     a_scratch = storage.allocate_scratch_arena()
     storage.update_scratch_arena_bytes(peak_scratch)
 
@@ -1763,15 +1881,15 @@ def build_qwen21_executable_artifacts(
     def _rp(slot: int) -> int:
         return _st("runtime_params") + slot * PARAM_SLOT_BYTES
 
-    kernel_sources, pipe_idx = collect_qwen21_kernel_sources(grain_root)
+    kernel_sources, pipe_idx = collect_qwen21_kernel_sources(grain_root, include_edit_kernels=enable_edit)
 
     # Shared text-encoder params (resolution-independent across all buckets!)
     p_gather = _p(
         _pack_u32_struct(
             "<8I",
-            s_txt,
+            s_vlm,
             mcfg.vocab_size,
-            s_txt,
+            s_vlm,
             mcfg.text_hidden_size,
             mcfg.text_hidden_size,
             mcfg.text_hidden_size,
@@ -1850,7 +1968,7 @@ def build_qwen21_executable_artifacts(
             "<8I", s_txt, mcfg.text_hidden_size, mcfg.text_hidden_size, mcfg.text_hidden_size, mcfg.text_hidden_size, mcfg.text_hidden_size, 0, 0
         )
     )
-    p_te_res = _p(_pack_u32_struct("<4I", s_txt * mcfg.text_hidden_size, 0, 0, 0))
+    p_te_res = _p(_pack_u32_struct("<4I", s_vlm * mcfg.text_hidden_size, 0, 0, 0))
     p_te_gu = _p(
         _pack_u32_struct(
             "<8I", s_txt, 2 * mcfg.text_ffn_size, mcfg.text_hidden_size, mcfg.text_hidden_size, mcfg.text_hidden_size, 2 * mcfg.text_ffn_size, 0, 0
@@ -1884,38 +2002,41 @@ def build_qwen21_executable_artifacts(
         out_off: int,
         n_out: int,
         k_in: int,
-        prep_p: int,
-        gemm_p: int,
+        prep_alloc: int,
+        prep_off: int,
+        gemm_alloc: int,
+        gemm_off: int,
+        m_cap: int,
         lbl: str,
     ) -> None:
         if w_spec["mode"] == "bf16":
             rec.dispatch(
                 "gemm_bf16_out_128x64",
-                (_div_ceil(n_out, 64), _div_ceil(s_txt, 128), 1),
+                (_div_ceil(n_out, 64), _div_ceil(m_cap, 128), 1),
                 (128, 1, 1),
-                ((0, a_scratch.id, in_off), (1, w_id, w_spec["w"]), (2, a_scratch.id, out_off), (3, a_params.id, gemm_p)),
+                ((0, a_scratch.id, in_off), (1, w_id, w_spec["w"]), (2, a_scratch.id, out_off), (3, gemm_alloc, gemm_off)),
                 label=lbl,
             )
             return
         rec.dispatch(
             "two_fwht128_signed_quant_int8_per_row_bf16",
-            (s_txt, 1, 1),
+            (m_cap, 1, 1),
             (256, 1, 1),
             (
                 (0, a_scratch.id, in_off),
                 (1, a_dit_g.id, dit_g["dummy"]),
                 (2, a_scratch.id, enc_te_xq),
                 (3, a_scratch.id, enc_te_asc),
-                (4, a_params.id, prep_p),
+                (4, prep_alloc, prep_off),
             ),
             label=f"{lbl}.prep",
         )
         use_128x64 = k_in > n_out
         gemm_fn = "gemm_w8a8_int8_bf16_128x64" if use_128x64 else "gemm_w8a8_int8_bf16_64x128"
         grid = (
-            (_div_ceil(n_out, 64), _div_ceil(s_txt, 128), 1)
+            (_div_ceil(n_out, 64), _div_ceil(m_cap, 128), 1)
             if use_128x64
-            else (_div_ceil(n_out, 128), _div_ceil(s_txt, 64), 1)
+            else (_div_ceil(n_out, 128), _div_ceil(m_cap, 64), 1)
         )
         rec.dispatch(
             gemm_fn,
@@ -1927,7 +2048,7 @@ def build_qwen21_executable_artifacts(
                 (2, a_scratch.id, enc_te_asc),
                 (3, w_id, w_spec["s"]),
                 (4, a_scratch.id, out_off),
-                (5, a_params.id, gemm_p),
+                (5, gemm_alloc, gemm_off),
             ),
             label=lbl,
         )
@@ -2030,18 +2151,110 @@ def build_qwen21_executable_artifacts(
             )
 
     # ------------------------------------------------------------------
-    # 4. Record (ENCODE, DENOISE, DECODE) for every resolution bucket
+    # 4. Record optional VISION program + (ENCODE, DENOISE, DECODE) per bucket
     # ------------------------------------------------------------------
     catalog = ProgramCatalog()
     bundle_programs: list[dict[str, Any]] = []
     bucket_specs: list[MediaBucketSpec] = []
     ops_summary: dict[str, dict[str, int]] = {}
 
+    if enable_edit:
+        assert a_image_tensor is not None and a_grid_thw is not None
+        assert a_vit_w is not None and a_vae_enc_w is not None
+        vis_smelt = ProgramRecorder(
+            ProgramSignature(
+                name=f"qwen21_vision_{max_patches}",
+                kind=ProgramKind.VISION,
+                batch_capacity=1,
+                token_capacity=max_patches,
+                prefill_capacity=max_patches,
+            )
+        )
+        vis_smelt.bind_input(
+            a_image_tensor.id, ValueSourceKind.IMAGE_TENSOR, byte_offset=0, indexing=InputIndexingKind.SCALAR
+        )
+        vis_smelt.bind_input(
+            a_grid_thw.id, ValueSourceKind.VISION_GRID_THW, byte_offset=0, indexing=InputIndexingKind.SCALAR
+        )
+        bind_image_feature_slot(vis_smelt, a_scalars.id, byte_offset=96)
+        vis_rec = _BundleProgramRecorder(vis_smelt, pipe_idx)
+        record_qwen21_vision_program(
+            vis=vis_rec,
+            vcfg=vcfg,
+            vae_cfg=mcfg.vae,
+            max_patches=max_patches,
+            a_image_tensor_id=a_image_tensor.id,
+            a_grid_thw_id=a_grid_thw.id,
+            a_vit_w_id=a_vit_w.id,
+            vit_offs=vit_offs,
+            a_vae_enc_w_id=a_vae_enc_w.id,
+            vae_enc_offs=vae_enc_offs,
+            a_dit_g_id=a_dit_g.id,
+            dit_g=dit_g,
+            a_params_id=a_params.id,
+            a_scratch_id=a_scratch.id,
+            state_alloc_id=state_alloc.id,
+            st_fn=_st,
+            p_fn=_p,
+            vis_scratch=vis_scratch,
+        )
+        vis_prog = vis_smelt.finalize()
+        catalog.add_program(vis_prog)
+        bundle_programs.append({"name": vis_prog.name, "ops": vis_rec.ops})
+        ops_summary["vision"] = {"vision_ops": len(vis_rec.ops)}
+
+    # Shared TI2I edit encode params (used when enable_edit=True)
+    if enable_edit:
+        te_n_pairs = mcfg.text_head_dim // 2
+        if te_n_pairs == sum(QWEN21_MROPE_SECTIONS):
+            mrope_h_lim = QWEN21_MROPE_SECTIONS[1] * 3
+            mrope_w_lim = QWEN21_MROPE_SECTIONS[2] * 3
+        else:
+            s_hw = max(1, te_n_pairs // 3)
+            mrope_h_lim = s_hw * 3
+            mrope_w_lim = s_hw * 3
+        p_te_mrope = _p(
+            _pack_u32_struct(
+                "<8I2f2I",
+                s_vlm,
+                mcfg.text_num_q_heads,
+                mcfg.text_num_kv_heads,
+                mcfg.text_head_dim,
+                te_qkv_dim,
+                te_qkv_dim,
+                mrope_h_lim,
+                mrope_w_lim,
+                QWEN21_NORM_EPS,
+                ecfg.rope_theta_text,
+                0,
+                0,
+            )
+        )
+        vis_insert_off = len(ecfg.prefix_tokens) + len(QWEN21_IMAGE1_TAG_TOKEN_IDS)
+        p_splice_vis = _p(_pack_u32_struct("<4I", max_vis_toks, mcfg.text_hidden_size, vis_insert_off, 0))
+        p_splice_ds = _p(_pack_u32_struct("<4I", max_vis_toks, mcfg.text_hidden_size, vis_insert_off, 1))
+        p_interleave = _p(
+            _pack_u32_struct("<4I", s_prefix, mcfg.dit_hidden_size, mcfg.text_hidden_size, ecfg.drop_idx)
+        )
+        p_tail_attn = _p(
+            _pack_u32_struct(
+                "<4If3I",
+                s_txt,
+                mcfg.dit_num_heads,
+                mcfg.dit_head_dim,
+                mcfg.dit_hidden_size,
+                1.0 / math.sqrt(float(mcfg.dit_head_dim)),
+                0,
+                0,
+                0,
+            )
+        )
+
     for b_idx, ((w_px, h_px), bs) in enumerate(zip(bucket_pairs, bucket_scratches)):
         lat_h = h_px // mcfg.vae_scale_factor
         lat_w = w_px // mcfg.vae_scale_factor
         s_img = lat_h * lat_w
-        s_kv_max = s_txt + s_img
+        s_kv_max = s_prefix + s_img
         lat_elems = s_img * mcfg.latent_channels
         vis_bytes = expected_visual_output_bytes(MediaPixelFormat.RGBA8, w_px, h_px, 1)
         b_label = f"{w_px}x{h_px}"
@@ -2052,8 +2265,8 @@ def build_qwen21_executable_artifacts(
                 name=f"qwen21_encode_{b_label}",
                 kind=ProgramKind.DIFFUSION_ENCODE,
                 batch_capacity=1,
-                token_capacity=s_txt,
-                prefill_capacity=s_txt,
+                token_capacity=s_prefix,
+                prefill_capacity=s_prefix,
                 media_bucket_index=b_idx,
             )
         )
@@ -2062,52 +2275,112 @@ def build_qwen21_executable_artifacts(
         bind_diffusion_dims(enc_smelt, a_scalars.id, byte_offset=32)
         enc_smelt.bind_input(a_scalars.id, ValueSourceKind.QUERY_LENGTH, byte_offset=64, indexing=InputIndexingKind.SCALAR)
         enc_smelt.bind_input(a_scalars.id, ValueSourceKind.PROMPT_TOKEN, byte_offset=128, indexing=InputIndexingKind.PACKED_TOKEN)
+        if enable_edit:
+            assert a_grid_thw is not None
+            bind_image_feature_slot(enc_smelt, a_scalars.id, byte_offset=96)
+            enc_smelt.bind_input(
+                a_grid_thw.id, ValueSourceKind.VISION_GRID_THW, byte_offset=0, indexing=InputIndexingKind.SCALAR
+            )
         enc = _BundleProgramRecorder(enc_smelt, pipe_idx)
 
-        p_prep = _p(
-            _pack_u32_struct(
-                "<14IfI",
-                s_txt,
-                len(ecfg.prefix_tokens),
-                len(ecfg.suffix_tokens),
-                ecfg.drop_idx,
-                lat_h,
-                lat_w,
-                mcfg.text_hidden_size,
-                mcfg.dit_hidden_size,
-                mcfg.dit_ffn_size,
-                mcfg.dit_num_heads,
-                mcfg.dit_head_dim,
-                ecfg.axes_dims_rope[0],
-                ecfg.axes_dims_rope[1],
-                ecfg.axes_dims_rope[2],
-                QWEN21_NORM_EPS,
-                prep_dn_flags,
+        if enable_edit:
+            assert a_grid_thw is not None
+            p_prep_ti2i = _p(
+                struct.pack(
+                    "<20If3I",
+                    s_vlm,
+                    s_prefix,
+                    len(ecfg.prefix_tokens),
+                    len(QWEN21_IMAGE1_TAG_TOKEN_IDS),
+                    len(ecfg.suffix_tokens),
+                    ecfg.drop_idx,
+                    lat_h,
+                    lat_w,
+                    mcfg.text_hidden_size,
+                    mcfg.text_ffn_size,
+                    mcfg.text_num_q_heads,
+                    mcfg.text_num_kv_heads,
+                    mcfg.text_head_dim,
+                    mcfg.dit_hidden_size,
+                    mcfg.dit_ffn_size,
+                    mcfg.dit_num_heads,
+                    mcfg.dit_head_dim,
+                    ecfg.axes_dims_rope[0],
+                    ecfg.axes_dims_rope[1],
+                    ecfg.axes_dims_rope[2],
+                    QWEN21_NORM_EPS,
+                    prep_dn_flags,
+                    max_patches,
+                    mcfg.latent_channels,
+                )
             )
-        )
-        enc.dispatch(
-            "qwen21_prep_text_and_pos",
-            (1, 1, 1),
-            (256, 1, 1),
-            (
-                (0, a_scalars.id, 64),
-                (1, a_scalars.id, 128),
-                (2, a_dit_g.id, dit_g["prefix_toks"]),
-                (3, a_dit_g.id, dit_g["suffix_toks"]),
-                (4, a_scratch.id, enc_full_toks),
-                (5, a_scratch.id, enc_pos_1d),
-                (6, state_alloc.id, _st("pos_3d_txt")),
-                (7, state_alloc.id, _st("pos_3d_img")),
-                (8, state_alloc.id, _st("step_meta")),
-                (9, state_alloc.id, _st("runtime_params")),
-                (10, a_params.id, p_prep),
-            ),
-            barrier_before=0,
-            label="qwen21.prep_text_and_pos",
-        )
+            enc.dispatch(
+                "qwen21_prep_ti2i_and_pos",
+                (1, 1, 1),
+                (256, 1, 1),
+                (
+                    (0, a_scalars.id, 64),
+                    (1, a_scalars.id, 128),
+                    (2, a_dit_g.id, dit_g["prefix_toks"]),
+                    (3, a_dit_g.id, dit_g["img_tag_toks"]),
+                    (4, a_dit_g.id, dit_g["suffix_toks"]),
+                    (5, a_grid_thw.id, 0),
+                    (6, a_scratch.id, enc_full_toks),
+                    (7, a_scratch.id, enc_pos_1d),
+                    (8, state_alloc.id, _st("pos_3d_txt")),
+                    (9, state_alloc.id, _st("pos_3d_img")),
+                    (10, state_alloc.id, _st("step_meta")),
+                    (11, state_alloc.id, _st("runtime_params")),
+                    (12, a_params.id, p_prep_ti2i),
+                ),
+                barrier_before=0,
+                label="qwen21.prep_ti2i_and_pos",
+            )
+        else:
+            p_prep = _p(
+                _pack_u32_struct(
+                    "<14IfI",
+                    s_txt,
+                    len(ecfg.prefix_tokens),
+                    len(ecfg.suffix_tokens),
+                    ecfg.drop_idx,
+                    lat_h,
+                    lat_w,
+                    mcfg.text_hidden_size,
+                    mcfg.dit_hidden_size,
+                    mcfg.dit_ffn_size,
+                    mcfg.dit_num_heads,
+                    mcfg.dit_head_dim,
+                    ecfg.axes_dims_rope[0],
+                    ecfg.axes_dims_rope[1],
+                    ecfg.axes_dims_rope[2],
+                    QWEN21_NORM_EPS,
+                    prep_dn_flags,
+                )
+            )
+            enc.dispatch(
+                "qwen21_prep_text_and_pos",
+                (1, 1, 1),
+                (256, 1, 1),
+                (
+                    (0, a_scalars.id, 64),
+                    (1, a_scalars.id, 128),
+                    (2, a_dit_g.id, dit_g["prefix_toks"]),
+                    (3, a_dit_g.id, dit_g["suffix_toks"]),
+                    (4, a_scratch.id, enc_full_toks),
+                    (5, a_scratch.id, enc_pos_1d),
+                    (6, state_alloc.id, _st("pos_3d_txt")),
+                    (7, state_alloc.id, _st("pos_3d_img")),
+                    (8, state_alloc.id, _st("step_meta")),
+                    (9, state_alloc.id, _st("runtime_params")),
+                    (10, a_params.id, p_prep),
+                ),
+                barrier_before=0,
+                label="qwen21.prep_text_and_pos",
+            )
         enc.dispatch(
             "gather_rows_bf16",
-            (_div_ceil(mcfg.text_hidden_size, 256), s_txt, 1),
+            (_div_ceil(mcfg.text_hidden_size, 256), s_vlm, 1),
             (256, 1, 1),
             (
                 (0, a_te_embed.id, te_embed_off),
@@ -2118,83 +2391,148 @@ def build_qwen21_executable_artifacts(
             barrier_before=2,
             label="te.embed_tokens",
         )
+        if enable_edit:
+            enc.dispatch(
+                "qwen21_splice_vision_embeds_bf16",
+                (_div_ceil(max_vis_toks * mcfg.text_hidden_size, 256), 1, 1),
+                (256, 1, 1),
+                (
+                    (0, a_scratch.id, enc_te_hid),
+                    (1, state_alloc.id, _st("vision_features")),
+                    (2, state_alloc.id, _st("step_meta")),
+                    (3, a_params.id, p_splice_vis),
+                ),
+                label="te.splice_vision_embeds",
+            )
+
+        te_p_alloc = state_alloc.id if enable_edit else a_params.id
+        te_rms_off = _rp(16) if enable_edit else p_te_rms
+        te_ph_off = _rp(17) if enable_edit else p_te_prep_h
+        te_pf_off = _rp(18) if enable_edit else p_te_prep_ffn
+        te_qkv_off = _rp(19) if enable_edit else p_te_qkv
+        te_o_off = _rp(20) if enable_edit else p_te_o
+        te_gu_off = _rp(21) if enable_edit else p_te_gu
+        te_dn_off = _rp(22) if enable_edit else p_te_dn
+        te_attn_off = _rp(23) if enable_edit else p_te_attn
+        te_sw_off = _rp(24) if enable_edit else p_te_sw
+        ds_stride = max_vis_toks * mcfg.text_hidden_size * 2
+
         for layer, lo in enumerate(te_layer_offs):
             w_id = a_te_a.id if lo["use_a"] else a_te_b.id
             enc.dispatch(
                 "rmsnorm_bf16",
-                (s_txt, 1, 1),
+                (s_vlm, 1, 1),
                 (256, 1, 1),
-                ((0, a_scratch.id, enc_te_hid), (1, w_id, lo["norm1"]), (2, a_scratch.id, enc_te_norm), (3, a_params.id, p_te_rms)),
+                ((0, a_scratch.id, enc_te_hid), (1, w_id, lo["norm1"]), (2, a_scratch.id, enc_te_norm), (3, te_p_alloc, te_rms_off)),
                 label=f"te.l{layer}.norm1",
             )
-            _emit_te_linear(enc, w_id, lo["qkv"], enc_te_norm, enc_te_qkv, te_qkv_dim, mcfg.text_hidden_size, p_te_prep_h, p_te_qkv, f"te.l{layer}.qkv")
-            enc.dispatch(
-                "qk_rmsnorm_rope_bf16",
-                (_div_ceil(mcfg.text_num_q_heads + mcfg.text_num_kv_heads, 4), s_txt, 1),
-                (128, 1, 1),
-                (
-                    (0, a_scratch.id, enc_te_qkv),
-                    (1, a_scratch.id, enc_te_qkv + mcfg.text_hidden_size * 2),
-                    (2, w_id, lo["q_norm"]),
-                    (3, w_id, lo["k_norm"]),
-                    (4, a_scratch.id, enc_pos_1d),
-                    (5, a_params.id, p_te_rope),
-                ),
-                label=f"te.l{layer}.qk_rope",
-            )
+            _emit_te_linear(enc, w_id, lo["qkv"], enc_te_norm, enc_te_qkv, te_qkv_dim, mcfg.text_hidden_size, te_p_alloc, te_ph_off, te_p_alloc, te_qkv_off, s_vlm, f"te.l{layer}.qkv")
+            if enable_edit:
+                enc.dispatch(
+                    "qwen21_mrope_qk_norm_bf16",
+                    (_div_ceil(mcfg.text_num_q_heads + mcfg.text_num_kv_heads, 4), s_vlm, 1),
+                    (128, 1, 1),
+                    (
+                        (0, a_scratch.id, enc_te_qkv),
+                        (1, a_scratch.id, enc_te_qkv + mcfg.text_hidden_size * 2),
+                        (2, w_id, lo["q_norm"]),
+                        (3, w_id, lo["k_norm"]),
+                        (4, a_scratch.id, enc_pos_1d),
+                        (5, state_alloc.id, _st("step_meta")),
+                        (6, a_params.id, p_te_mrope),
+                    ),
+                    label=f"te.l{layer}.qk_mrope",
+                )
+            else:
+                enc.dispatch(
+                    "qk_rmsnorm_rope_bf16",
+                    (_div_ceil(mcfg.text_num_q_heads + mcfg.text_num_kv_heads, 4), s_txt, 1),
+                    (128, 1, 1),
+                    (
+                        (0, a_scratch.id, enc_te_qkv),
+                        (1, a_scratch.id, enc_te_qkv + mcfg.text_hidden_size * 2),
+                        (2, w_id, lo["q_norm"]),
+                        (3, w_id, lo["k_norm"]),
+                        (4, a_scratch.id, enc_pos_1d),
+                        (5, a_params.id, p_te_rope),
+                    ),
+                    label=f"te.l{layer}.qk_rope",
+                )
             enc.dispatch(
                 "dit_flash_attn_nax_bf16_d128",
-                (_div_ceil(s_txt, 64), mcfg.text_num_q_heads, 1),
+                (_div_ceil(s_vlm, 64), mcfg.text_num_q_heads, 1),
                 (128, 1, 1),
                 (
                     (0, a_scratch.id, enc_te_qkv),
                     (1, a_scratch.id, enc_te_qkv + mcfg.text_hidden_size * 2),
                     (2, a_scratch.id, enc_te_qkv + (mcfg.text_hidden_size + kv_dim_te) * 2),
                     (3, a_scratch.id, enc_te_attn),
-                    (4, a_params.id, p_te_attn),
+                    (4, te_p_alloc, te_attn_off),
                 ),
                 label=f"te.l{layer}.attn",
             )
-            _emit_te_linear(enc, w_id, lo["o_proj"], enc_te_attn, enc_te_br, mcfg.text_hidden_size, mcfg.text_hidden_size, p_te_prep_h, p_te_o, f"te.l{layer}.o_proj")
+            _emit_te_linear(enc, w_id, lo["o_proj"], enc_te_attn, enc_te_br, mcfg.text_hidden_size, mcfg.text_hidden_size, te_p_alloc, te_ph_off, te_p_alloc, te_o_off, s_vlm, f"te.l{layer}.o_proj")
             enc.dispatch(
                 "qwen21_residual_add_bf16",
-                (_div_ceil(s_txt * mcfg.text_hidden_size, 1024), 1, 1),
+                (_div_ceil(s_vlm * mcfg.text_hidden_size, 1024), 1, 1),
                 (256, 1, 1),
                 ((0, a_scratch.id, enc_te_hid), (1, a_scratch.id, enc_te_br), (2, a_params.id, p_te_res)),
                 label=f"te.l{layer}.res1",
             )
             enc.dispatch(
                 "rmsnorm_bf16",
-                (s_txt, 1, 1),
+                (s_vlm, 1, 1),
                 (256, 1, 1),
-                ((0, a_scratch.id, enc_te_hid), (1, w_id, lo["norm2"]), (2, a_scratch.id, enc_te_norm), (3, a_params.id, p_te_rms)),
+                ((0, a_scratch.id, enc_te_hid), (1, w_id, lo["norm2"]), (2, a_scratch.id, enc_te_norm), (3, te_p_alloc, te_rms_off)),
                 label=f"te.l{layer}.norm2",
             )
-            _emit_te_linear(enc, w_id, lo["gate_up"], enc_te_norm, enc_te_gu, 2 * mcfg.text_ffn_size, mcfg.text_hidden_size, p_te_prep_h, p_te_gu, f"te.l{layer}.gate_up")
+            _emit_te_linear(enc, w_id, lo["gate_up"], enc_te_norm, enc_te_gu, 2 * mcfg.text_ffn_size, mcfg.text_hidden_size, te_p_alloc, te_ph_off, te_p_alloc, te_gu_off, s_vlm, f"te.l{layer}.gate_up")
             enc.dispatch(
                 "swiglu_bf16",
-                (_div_ceil(mcfg.text_ffn_size, 256), s_txt, 1),
+                (_div_ceil(mcfg.text_ffn_size, 256), s_vlm, 1),
                 (256, 1, 1),
-                ((0, a_scratch.id, enc_te_gu), (1, a_scratch.id, enc_te_gu), (2, a_scratch.id, enc_te_sw), (3, a_params.id, p_te_sw)),
+                ((0, a_scratch.id, enc_te_gu), (1, a_scratch.id, enc_te_gu), (2, a_scratch.id, enc_te_sw), (3, te_p_alloc, te_sw_off)),
                 label=f"te.l{layer}.swiglu",
             )
-            _emit_te_linear(enc, w_id, lo["down"], enc_te_sw, enc_te_br, mcfg.text_hidden_size, mcfg.text_ffn_size, p_te_prep_ffn, p_te_dn, f"te.l{layer}.down")
+            _emit_te_linear(enc, w_id, lo["down"], enc_te_sw, enc_te_br, mcfg.text_hidden_size, mcfg.text_ffn_size, te_p_alloc, te_pf_off, te_p_alloc, te_dn_off, s_vlm, f"te.l{layer}.down")
             enc.dispatch(
                 "qwen21_residual_add_bf16",
-                (_div_ceil(s_txt * mcfg.text_hidden_size, 1024), 1, 1),
+                (_div_ceil(s_vlm * mcfg.text_hidden_size, 1024), 1, 1),
                 (256, 1, 1),
                 ((0, a_scratch.id, enc_te_hid), (1, a_scratch.id, enc_te_br), (2, a_params.id, p_te_res)),
                 label=f"te.l{layer}.res2",
             )
+            if enable_edit and layer < len(vcfg.deepstack_visual_indexes):
+                enc.dispatch(
+                    "qwen21_splice_vision_embeds_bf16",
+                    (_div_ceil(max_vis_toks * mcfg.text_hidden_size, 256), 1, 1),
+                    (256, 1, 1),
+                    (
+                        (0, a_scratch.id, enc_te_hid),
+                        (1, state_alloc.id, _st("vision_deepstack") + layer * ds_stride),
+                        (2, state_alloc.id, _st("step_meta")),
+                        (3, a_params.id, p_splice_ds),
+                    ),
+                    label=f"te.l{layer}.deepstack_add",
+                )
 
-        # Slice off system tokens -> txt_in -> 32L DiT causal text prefix KV prefill
-        enc.dispatch(
-            "qwen21_slice_text_hidden_bf16",
-            (_div_ceil(s_txt * mcfg.text_hidden_size, 1024), 1, 1),
-            (256, 1, 1),
-            ((0, a_scratch.id, enc_te_hid), (1, a_scratch.id, enc_te_br), (2, state_alloc.id, _st("step_meta")), (3, a_params.id, p_slice)),
-            label="dit.txt_in.slice",
-        )
+        # Slice off system tokens -> txt_in (+ optional img_in(ref_latents) interleave) -> 32L DiT prefix KV prefill
+        if enable_edit:
+            enc.dispatch(
+                "qwen21_gather_txt_for_dit_bf16",
+                (_div_ceil(s_txt * mcfg.text_hidden_size, 256), 1, 1),
+                (256, 1, 1),
+                ((0, a_scratch.id, enc_te_hid), (1, a_scratch.id, enc_te_br), (2, state_alloc.id, _st("step_meta")), (3, a_params.id, p_interleave)),
+                label="dit.txt_in.gather",
+            )
+        else:
+            enc.dispatch(
+                "qwen21_slice_text_hidden_bf16",
+                (_div_ceil(s_txt * mcfg.text_hidden_size, 1024), 1, 1),
+                (256, 1, 1),
+                ((0, a_scratch.id, enc_te_hid), (1, a_scratch.id, enc_te_br), (2, state_alloc.id, _st("step_meta")), (3, a_params.id, p_slice)),
+                label="dit.txt_in.slice",
+            )
         enc.dispatch(
             "rmsnorm_bf16",
             (s_txt, 1, 1),
@@ -2220,11 +2558,42 @@ def build_qwen21_executable_artifacts(
             "gemm_bf16_out_128x64",
             (_div_ceil(mcfg.dit_hidden_size, 64), _div_ceil(s_txt, 128), 1),
             (128, 1, 1),
-            ((0, a_scratch.id, enc_dit_norm), (1, a_dit_g.id, dit_g["txt_in2"]), (2, a_scratch.id, enc_dit_hid), (3, state_alloc.id, _rp(14))),
+            (
+                (0, a_scratch.id, enc_dit_norm),
+                (1, a_dit_g.id, dit_g["txt_in2"]),
+                (2, a_scratch.id, enc_dit_br if enable_edit else enc_dit_hid),
+                (3, state_alloc.id, _rp(14)),
+            ),
             label="dit.txt_in.out_layer",
         )
+        if enable_edit:
+            enc.dispatch(
+                "gemm_bf16_out_128x64",
+                (_div_ceil(mcfg.dit_hidden_size, 64), _div_ceil(max_patches, 128), 1),
+                (128, 1, 1),
+                (
+                    (0, state_alloc.id, _st("ref_latents")),
+                    (1, a_dit_g.id, dit_g["img_in"]),
+                    (2, a_scratch.id, enc_dit_norm),
+                    (3, state_alloc.id, _rp(25)),
+                ),
+                label="dit.img_in.ref_latents",
+            )
+            enc.dispatch(
+                "qwen21_interleave_dit_prefix_bf16",
+                (_div_ceil(s_prefix * mcfg.dit_hidden_size, 256), 1, 1),
+                (256, 1, 1),
+                (
+                    (0, a_scratch.id, enc_dit_br),
+                    (1, a_scratch.id, enc_dit_norm),
+                    (2, a_scratch.id, enc_dit_hid),
+                    (3, state_alloc.id, _st("step_meta")),
+                    (4, a_params.id, p_interleave),
+                ),
+                label="dit.interleave_prefix",
+            )
 
-        p_kv = _p(_pack_u32_struct("<4I", mcfg.dit_hidden_size, s_img, s_txt, 0))
+        p_kv = _p(_pack_u32_struct("<4I", mcfg.dit_hidden_size, s_img, s_prefix, 0))
         mod_t0 = dit_g["mod_t0"]
         sc1_0 = mod_t0 + 0 * mcfg.dit_hidden_size * 2
         gt1_0 = mod_t0 + 1 * mcfg.dit_hidden_size * 2
@@ -2234,24 +2603,24 @@ def build_qwen21_executable_artifacts(
             if can_fuse_adaln and bo["qkv"]["mode"] == "w8a8_rot":
                 enc.dispatch(
                     "qwen21_adaln_fwht128_smooth_quant_int8_bf16",
-                    (s_txt, 1, 1),
+                    (s_prefix, 1, 1),
                     (256, 1, 1),
                     ((0, a_scratch.id, enc_dit_hid), (1, a_dit_g.id, sc1_0), (2, a_dit_b.id, bo["qkv"]["inv"]), (3, a_scratch.id, enc_dit_xq), (4, a_scratch.id, enc_dit_asc), (5, state_alloc.id, _rp(15))),
                     label=f"dit_pref.b{b}.adaln1_q",
                 )
-                _emit_dit_linear(enc, bo["qkv"], enc_dit_norm, enc_dit_qkv, enc_dit_xq, enc_dit_asc, s_txt, 3 * mcfg.dit_hidden_size, mcfg.dit_hidden_size, state_alloc.id, _rp(4), state_alloc.id, _rp(6), f"dit_pref.b{b}.qkv", skip_prep=True)
+                _emit_dit_linear(enc, bo["qkv"], enc_dit_norm, enc_dit_qkv, enc_dit_xq, enc_dit_asc, s_prefix, 3 * mcfg.dit_hidden_size, mcfg.dit_hidden_size, state_alloc.id, _rp(4), state_alloc.id, _rp(6), f"dit_pref.b{b}.qkv", skip_prep=True)
             else:
                 enc.dispatch(
                     "dit_adaln_rmsnorm_bf16",
-                    (s_txt, 1, 1),
+                    (s_prefix, 1, 1),
                     (256, 1, 1),
                     ((0, a_scratch.id, enc_dit_hid), (1, a_dit_g.id, dit_g["dummy"]), (2, a_dit_g.id, dit_g["dummy"]), (3, a_dit_g.id, sc1_0), (4, a_scratch.id, enc_dit_norm), (5, state_alloc.id, _rp(0))),
                     label=f"dit_pref.b{b}.adaln1",
                 )
-                _emit_dit_linear(enc, bo["qkv"], enc_dit_norm, enc_dit_qkv, enc_dit_xq, enc_dit_asc, s_txt, 3 * mcfg.dit_hidden_size, mcfg.dit_hidden_size, state_alloc.id, _rp(4), state_alloc.id, _rp(6), f"dit_pref.b{b}.qkv")
+                _emit_dit_linear(enc, bo["qkv"], enc_dit_norm, enc_dit_qkv, enc_dit_xq, enc_dit_asc, s_prefix, 3 * mcfg.dit_hidden_size, mcfg.dit_hidden_size, state_alloc.id, _rp(4), state_alloc.id, _rp(6), f"dit_pref.b{b}.qkv")
             enc.dispatch(
                 "dit_qk_norm_rope_nd_bf16",
-                (_div_ceil(2 * mcfg.dit_num_heads, 4), s_txt, 1),
+                (_div_ceil(2 * mcfg.dit_num_heads, 4), s_prefix, 1),
                 (128, 1, 1),
                 (
                     (0, a_scratch.id, enc_dit_qkv),
@@ -2266,7 +2635,7 @@ def build_qwen21_executable_artifacts(
             )
             enc.dispatch(
                 "qwen21_extract_prefix_kv_bf16",
-                (_div_ceil(s_txt * mcfg.dit_hidden_size, 1024), 1, 1),
+                (_div_ceil(s_prefix * mcfg.dit_hidden_size, 1024), 1, 1),
                 (256, 1, 1),
                 (
                     (0, a_scratch.id, enc_dit_qkv),
@@ -2281,7 +2650,7 @@ def build_qwen21_executable_artifacts(
             if b < mcfg.dit_num_layers - 1:
                 enc.dispatch(
                     "dit_flash_attn_nax_bf16_d128",
-                    (_div_ceil(s_txt, 64), mcfg.dit_num_heads, 1),
+                    (_div_ceil(s_prefix, 64), mcfg.dit_num_heads, 1),
                     (128, 1, 1),
                     (
                         (0, a_scratch.id, enc_dit_qkv),
@@ -2292,10 +2661,23 @@ def build_qwen21_executable_artifacts(
                     ),
                     label=f"dit_pref.b{b}.attn",
                 )
-                _emit_dit_linear(enc, bo["out"], enc_dit_attn, enc_dit_br, enc_dit_xq, enc_dit_asc, s_txt, mcfg.dit_hidden_size, mcfg.dit_hidden_size, state_alloc.id, _rp(4), state_alloc.id, _rp(7), f"dit_pref.b{b}.out")
+                if enable_edit:
+                    enc.dispatch(
+                        "qwen21_dit_attn_causal_tail_bf16",
+                        (mcfg.dit_num_heads, _div_ceil(s_txt, 8), 1),
+                        (256, 1, 1),
+                        (
+                            (0, a_scratch.id, enc_dit_qkv),
+                            (1, a_scratch.id, enc_dit_attn),
+                            (2, state_alloc.id, _st("step_meta")),
+                            (3, a_params.id, p_tail_attn),
+                        ),
+                        label=f"dit_pref.b{b}.attn_tail",
+                    )
+                _emit_dit_linear(enc, bo["out"], enc_dit_attn, enc_dit_br, enc_dit_xq, enc_dit_asc, s_prefix, mcfg.dit_hidden_size, mcfg.dit_hidden_size, state_alloc.id, _rp(4), state_alloc.id, _rp(7), f"dit_pref.b{b}.out")
                 enc.dispatch(
                     "dit_gated_residual_add_bf16",
-                    (_div_ceil(s_txt * mcfg.dit_hidden_size, 1024), 1, 1),
+                    (_div_ceil(s_prefix * mcfg.dit_hidden_size, 1024), 1, 1),
                     (256, 1, 1),
                     ((0, a_scratch.id, enc_dit_hid), (1, a_scratch.id, enc_dit_br), (2, a_dit_g.id, gt1_0), (3, state_alloc.id, _rp(1))),
                     label=f"dit_pref.b{b}.gate1",
@@ -2303,32 +2685,32 @@ def build_qwen21_executable_artifacts(
                 if can_fuse_adaln and bo["gate_up"]["mode"] == "w8a8_rot":
                     enc.dispatch(
                         "qwen21_adaln_fwht128_smooth_quant_int8_bf16",
-                        (s_txt, 1, 1),
+                        (s_prefix, 1, 1),
                         (256, 1, 1),
                         ((0, a_scratch.id, enc_dit_hid), (1, a_dit_g.id, sc2_0), (2, a_dit_b.id, bo["gate_up"]["inv"]), (3, a_scratch.id, enc_dit_xq), (4, a_scratch.id, enc_dit_asc), (5, state_alloc.id, _rp(15))),
                         label=f"dit_pref.b{b}.adaln2_q",
                     )
-                    _emit_dit_linear(enc, bo["gate_up"], enc_dit_norm, enc_dit_gu, enc_dit_xq, enc_dit_asc, s_txt, 2 * mcfg.dit_ffn_size, mcfg.dit_hidden_size, state_alloc.id, _rp(4), state_alloc.id, _rp(8), f"dit_pref.b{b}.gate_up", skip_prep=True)
+                    _emit_dit_linear(enc, bo["gate_up"], enc_dit_norm, enc_dit_gu, enc_dit_xq, enc_dit_asc, s_prefix, 2 * mcfg.dit_ffn_size, mcfg.dit_hidden_size, state_alloc.id, _rp(4), state_alloc.id, _rp(8), f"dit_pref.b{b}.gate_up", skip_prep=True)
                 else:
                     enc.dispatch(
                         "dit_adaln_rmsnorm_bf16",
-                        (s_txt, 1, 1),
+                        (s_prefix, 1, 1),
                         (256, 1, 1),
                         ((0, a_scratch.id, enc_dit_hid), (1, a_dit_g.id, dit_g["dummy"]), (2, a_dit_g.id, dit_g["dummy"]), (3, a_dit_g.id, sc2_0), (4, a_scratch.id, enc_dit_norm), (5, state_alloc.id, _rp(0))),
                         label=f"dit_pref.b{b}.adaln2",
                     )
-                    _emit_dit_linear(enc, bo["gate_up"], enc_dit_norm, enc_dit_gu, enc_dit_xq, enc_dit_asc, s_txt, 2 * mcfg.dit_ffn_size, mcfg.dit_hidden_size, state_alloc.id, _rp(4), state_alloc.id, _rp(8), f"dit_pref.b{b}.gate_up")
+                    _emit_dit_linear(enc, bo["gate_up"], enc_dit_norm, enc_dit_gu, enc_dit_xq, enc_dit_asc, s_prefix, 2 * mcfg.dit_ffn_size, mcfg.dit_hidden_size, state_alloc.id, _rp(4), state_alloc.id, _rp(8), f"dit_pref.b{b}.gate_up")
                 enc.dispatch(
                     "swiglu_bf16",
-                    (_div_ceil(mcfg.dit_ffn_size, 256), s_txt, 1),
+                    (_div_ceil(mcfg.dit_ffn_size, 256), s_prefix, 1),
                     (256, 1, 1),
                     ((0, a_scratch.id, enc_dit_gu), (1, a_scratch.id, enc_dit_gu), (2, a_scratch.id, enc_dit_sw), (3, state_alloc.id, _rp(10))),
                     label=f"dit_pref.b{b}.swiglu",
                 )
-                _emit_dit_linear(enc, bo["down"], enc_dit_sw, enc_dit_br, enc_dit_xq, enc_dit_asc, s_txt, mcfg.dit_hidden_size, mcfg.dit_ffn_size, state_alloc.id, _rp(5), state_alloc.id, _rp(9), f"dit_pref.b{b}.down")
+                _emit_dit_linear(enc, bo["down"], enc_dit_sw, enc_dit_br, enc_dit_xq, enc_dit_asc, s_prefix, mcfg.dit_hidden_size, mcfg.dit_ffn_size, state_alloc.id, _rp(5), state_alloc.id, _rp(9), f"dit_pref.b{b}.down")
                 enc.dispatch(
                     "dit_gated_residual_add_bf16",
-                    (_div_ceil(s_txt * mcfg.dit_hidden_size, 1024), 1, 1),
+                    (_div_ceil(s_prefix * mcfg.dit_hidden_size, 1024), 1, 1),
                     (256, 1, 1),
                     ((0, a_scratch.id, enc_dit_hid), (1, a_scratch.id, enc_dit_br), (2, a_dit_g.id, gt2_0), (3, state_alloc.id, _rp(1))),
                     label=f"dit_pref.b{b}.gate2",
@@ -2853,30 +3235,55 @@ def build_qwen21_executable_artifacts(
         default_bucket_index=0,
         buckets=tuple(bucket_specs),
         max_batch_outputs=1,
-        supports_edits=False,
+        supports_edits=enable_edit,
         supports_mask=False,
         supports_negative_prompt=False,
-        max_reference_media=0,
-        max_reference_media_bytes=0,
+        max_reference_media=1 if enable_edit else 0,
+        max_reference_media_bytes=(64 * 1024 * 1024) if enable_edit else 0,
         requires_text_encoder=True,
         supported_output_formats=("png", "webp", "jpeg"),
         default_output_format="png",
     )
 
+    vision_cap = (
+        VisionCapacity(
+            max_images_per_request=1,
+            patches_per_feature=vcfg.spatial_merge_size * vcfg.spatial_merge_size,
+            patch_capacities=(max_patches,),
+            patch_size=vcfg.patch_size,
+            image_token_id=QWEN21_IMAGE_PAD_TOKEN_ID,
+            image_newline_token_id=0,
+            image_end_token_id=0,
+        )
+        if enable_edit
+        else VisionCapacity()
+    )
+    frontend_contract = (
+        FrontendContract(
+            image_preprocessor=ImagePreprocessorKind.PATCH_MERGE,
+            image_layout=ImageLayoutKind.MERGED_SPATIAL_2X2,
+        )
+        if enable_edit
+        else FrontendContract()
+    )
+
     raw_hw = getattr(device, "hardware_identity", "apple10")
     hw_id = raw_hw if raw_hw in ("apple10", "apple10-metal4") or raw_hw.startswith("apple10:") else "apple10"
     b0_label = bucket_specs[0].label if len(bucket_specs) == 1 else f"multi{len(bucket_specs)}"
+    edit_tag = "-edit" if enable_edit else ""
     contract = ServingContractSpec(
         model_id="Qwen/Qwen-Image-2.1-Turbo",
-        identity=f"qwen_image_21_turbo-{arm}-{text_arm}-{b0_label}-c4",
+        identity=f"qwen_image_21_turbo-{arm}-{text_arm}-{b0_label}{edit_tag}-c4",
         vocab=VocabContract(
             vocabulary=mcfg.vocab_size,
             input_vocabulary=mcfg.vocab_size,
             eos_token_ids=QWEN3_VL_8B_EOS_TOKENS if checkpoint_dir is not None else (0,),
         ),
         sampling_defaults=None,  # type: ignore[arg-type]
-        vision=VisionCapacity(),
-        frontend=FrontendContract(),
+        vision=vision_cap,
+        vision_feature_slots=1 if enable_edit else 0,
+        vision_features_per_request=max_vis_toks if enable_edit else 0,
+        frontend=frontend_contract,
         cache_geometry=CacheGeometryContract(
             page_tokens=0,
             planes=(),
@@ -2890,8 +3297,8 @@ def build_qwen21_executable_artifacts(
             regions=tuple(StateRegion(r.name, r.offset_bytes, r.aligned_size_bytes) for r in state_layout.regions),
         ),
         max_active=1,
-        max_sequence_tokens=s_txt,
-        prefill_chunk_size=s_txt,
+        max_sequence_tokens=s_prefix,
+        prefill_chunk_size=s_prefix,
         page_tokens=0,
         catalog=catalog,
         rebuild_manifest=RebuildManifest(
@@ -2915,6 +3322,9 @@ def build_qwen21_executable_artifacts(
         "weights.vae_decoder": vae_bytes,
         "weights.static_params": params_bytes,
     }
+    if enable_edit:
+        weight_payloads["weights.vision_vit"] = vit_bytes
+        weight_payloads["weights.vae_encoder"] = vae_enc_bytes
 
     return PreparedBuildArtifacts(
         storage=storage,
@@ -2926,6 +3336,8 @@ def build_qwen21_executable_artifacts(
             "arm": arm,
             "text_arm": "w8a8_two_rot" if use_te_w8a8 else "bf16",
             "fused_dit_pre_quant": can_fuse_adaln and can_fuse_swiglu,
+            "supports_edits": enable_edit,
+            "max_vision_patches": max_patches,
             "buckets": [b.label for b in bucket_specs],
             "outlier_promoted_sites": list(dit_plan.outlier_promoted_sites),
             "ops_by_bucket": ops_summary,

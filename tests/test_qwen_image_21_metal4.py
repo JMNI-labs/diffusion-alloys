@@ -13,6 +13,7 @@ import pytest
 
 from diffusion_alloys.components.safetensors_io import bf16_bytes_to_f32
 from diffusion_alloys.components.vae_qwen21 import Qwen21VaeConfig
+from diffusion_alloys.components.vit_qwen3vl import Qwen3VlVisionConfig
 from diffusion_alloys.recipes.qwen_image_21_exporter import Qwen21ModelConfig
 from diffusion_alloys.recipes.qwen_image_21_metal4 import (
     ArenaBuilder,
@@ -215,6 +216,7 @@ def test_qwen21_executable_ingot_multi_bucket_crucible_export(tmp_path: Path) ->
         text_arm="w8a8_two_rot",
         buckets=((32, 32), (64, 32)),
         fuse_dit_pre_quant=True,
+        enable_editing=False,
         prefix_tokens=(1, 2, 3),
         suffix_tokens=(4, 5),
         drop_idx=1,
@@ -291,6 +293,7 @@ def test_build_qwen21_w8a8_g128_arm_uses_group_major_scale_strides() -> None:
         text_arm="bf16",
         buckets=((32, 32),),
         fuse_dit_pre_quant=False,
+        enable_editing=False,
         prefix_tokens=(1, 2, 3),
         suffix_tokens=(4, 5),
         drop_idx=1,
@@ -331,3 +334,124 @@ def test_build_qwen21_w8a8_g128_arm_uses_group_major_scale_strides() -> None:
         assert m == s_img
         assert (a_sc_stride & 0x7FFFFFFF) == s_img
         assert b_sc_stride == n
+
+
+@pytest.mark.skipif(
+    _find_sibling_grain() is None or not _has_smelt_and_crucible(),
+    reason="requires sibling grain + smelt + superalloy_crucible",
+)
+def test_build_and_export_qwen21_editing_ingot_with_crucible(tmp_path: Path) -> None:
+    """Compile all 22 MSL 4.1 editing kernels (ViT + VAE encoder + TI2I encode) via superalloy_crucible."""
+    import fcntl
+
+    import superalloy_crucible as crucible
+    from smelt.preparation.runtime_core import IngotOutputFormat, RuntimeCoreExporter
+    from smelt.preparation.tuning import M5_PRO_ROOFLINE_PROFILE
+
+    grain_root = _find_sibling_grain()
+    assert grain_root is not None
+
+    tiny_model = Qwen21ModelConfig(
+        vocab_size=256,
+        text_hidden_size=128,
+        text_ffn_size=256,
+        text_num_layers=2,
+        text_num_q_heads=2,
+        text_num_kv_heads=1,
+        text_head_dim=64,
+        dit_hidden_size=128,
+        dit_ffn_size=256,
+        dit_num_layers=2,
+        dit_num_heads=2,
+        dit_head_dim=64,
+        latent_channels=8,
+        max_text_tokens=32,
+        vae_scale_factor=8,
+        vae=Qwen21VaeConfig(
+            decoder_base_dim=8,
+            encoder_base_dim=4,
+            z_dim=8,
+            in_channels=4,
+            out_channels=4,
+            dim_mult=(1, 2, 4, 4),
+            num_res_blocks=1,
+            temperal_upsample=(True, True, False),
+            temperal_downsample=(False, True, True),
+            scale_factor_spatial=8,
+        ),
+    )
+    tiny_vision = Qwen3VlVisionConfig(
+        depth=2,
+        hidden_size=32,
+        num_heads=2,
+        intermediate_size=64,
+        in_channels=3,
+        patch_size=8,
+        temporal_patch_size=2,
+        spatial_merge_size=2,
+        num_position_embeddings=16,
+        out_hidden_size=128,
+        deepstack_visual_indexes=(0, 1),
+    )
+
+    class _Dev:
+        name = M5_PRO_ROOFLINE_PROFILE.name
+        hw_model = M5_PRO_ROOFLINE_PROFILE.hw_model
+        gpu_family = M5_PRO_ROOFLINE_PROFILE.gpu_family
+        msl_version = M5_PRO_ROOFLINE_PROFILE.msl_version
+        submission = M5_PRO_ROOFLINE_PROFILE.submission
+        hardware_identity = "apple10"
+
+    sk_hex, _pk_hex = crucible.generate_ed25519_keypair()
+    ecfg = ExecutableIngotBuildConfig(
+        model=tiny_model,
+        arm_name="w8a8_rot",
+        text_arm="w8a8_two_rot",
+        buckets=((32, 32), (64, 32)),
+        fuse_dit_pre_quant=True,
+        enable_editing=True,
+        vision=tiny_vision,
+        max_vision_patches=32,
+        prefix_tokens=(1, 2, 3),
+        suffix_tokens=(4, 5),
+        drop_idx=1,
+        sigmas=(1.0, 0.5),
+    )
+
+    out_dir = tmp_path / "qwen21_edit_ingot"
+    lock_path = Path(tempfile.gettempdir()) / f"diffusion_alloys_gpu_{os.getuid()}.lock"
+    with open(lock_path, "w", encoding="utf-8") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        res = RuntimeCoreExporter(device=_Dev()).export(
+            recipe_name="qwen_image_21_turbo",
+            arm_name="w8a8_rot",
+            build_fn=lambda _loader, dev: build_qwen21_executable_artifacts(
+                grain_root=grain_root,
+                checkpoint_dir=None,
+                config=ecfg,
+                device=dev,
+                signing_key_hex=sk_hex,
+                publisher_id="jmni-dev",
+            ),
+            output_path=out_dir,
+            output_format=IngotOutputFormat.DIRECTORY,
+            signing_key_hex=sk_hex,
+            publisher_id="jmni-dev",
+            use_crucible=True,
+            compact="auto",
+        )
+
+    assert res.used_crucible is True
+    assert res.program_count == 7  # 1 VISION + 2 buckets x (ENCODE, DENOISE, DECODE)
+    assert (out_dir / "model.safetensors").is_file()
+    assert (out_dir / "deployments" / "apple10-tp1" / "rank-0" / "archive.safetensors").is_file()
+    assert (out_dir / "deployments" / "apple10-tp1" / "rank-0" / "programs.safetensors").is_file()
+
+
+def test_cli_export_ingot_help_exits_cleanly() -> None:
+    """Verify export-ingot subcommand resolves all imports cleanly (regression guard)."""
+    from diffusion_alloys.cli import main
+
+    with pytest.raises(SystemExit) as exc_info:
+        main(["export-ingot", "--help"])
+    assert exc_info.value.code == 0
