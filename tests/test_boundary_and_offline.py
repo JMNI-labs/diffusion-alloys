@@ -189,3 +189,29 @@ def test_offline_runtime_import_isolation_in_process_and_subprocess(capsys) -> N
         check=False,
     )
     assert proc.returncode == 0, f"Subprocess isolation failed:\n{proc.stderr}"
+
+
+def test_export_banner_renders_mac_metal_engine_to_stderr_only() -> None:
+    """Export banner must render the 3D cube + MAC-METAL ENGINE to stderr without ANSI when non-TTY."""
+    import io
+
+    from diffusion_alloys.banner import CUBE_LINES, format_export_banner, print_export_banner
+
+    plain = format_export_banner(
+        detail_line_1="Exporting qwen_image_21_turbo",
+        detail_line_2="Buckets: 1024x1024",
+        use_color=False,
+    )
+    assert "MAC-METAL ENGINE" in plain
+    assert "Exporting qwen_image_21_turbo" in plain
+    assert "\x1b[" not in plain
+    assert len(plain.splitlines()) == len(CUBE_LINES)
+
+    colored = format_export_banner(use_color=True)
+    assert "\x1b[" in colored
+    assert "MAC-METAL ENGINE" in colored
+
+    buf = io.StringIO()
+    print_export_banner(stream=buf)
+    assert "MAC-METAL ENGINE" in buf.getvalue()
+    assert "\x1b[" not in buf.getvalue()

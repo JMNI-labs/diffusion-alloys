@@ -32,7 +32,8 @@ diffusion-alloys export-ingot \
 
 Notes:
 - `--act-rms <path/to/act_rms.npz>` (optional, recommended for `w8a8_rot`): supplies calibrated activation RMS statistics for per-channel smoothing and automatic BF16 promotion of extreme activation-outlier layers.
-- All resolution buckets specified in `--buckets` share a single copy of the model weights (`~14.8 GiB` total for all 4 buckets combined).
+- Image editing is enabled by default (`--max-vision-patches 4096` supports reference images up to `1024x1024` / `1280x768`); pass `--no-editing` to export a text-to-image-only ingot.
+- All resolution buckets specified in `--buckets` share a single copy of the model weights (`~15.9 GiB` with editing enabled, `~14.8 GiB` text-to-image only).
 - If `--signing-key-hex` is omitted, a local Ed25519 keypair is generated and its trust bundle is written to `<output>/dev_publisher.json`.
 
 ### Optional: Re-sign with a Production Key
@@ -129,3 +130,26 @@ Supported parameters:
 - `steps`: iteration count within the ingot's declared bounds (`8` for `Qwen-Image-2.1-Turbo`).
 - `seed`: optional `uint64` seed for deterministic reproduction.
 - `output_format`: `png` (default, RGBA8), `webp`, or `jpeg`.
+
+---
+
+## 6. Edit Images
+
+Ingots exported with editing enabled (the default for `Qwen-Image-2.1-Turbo`) support **both** direct multipart/JSON image editing and multi-turn conversational editing in chat.
+
+### Option 1 — OpenAI Image Edits API (`POST /v1/images/edits`)
+
+```bash
+curl -s http://127.0.0.1:8000/v1/images/edits \
+  -F "model=qwen-image-2.1-turbo" \
+  -F "image=@out.png" \
+  -F "prompt=Change the lighting to deep emerald green and cyan neon and update the top title to SILVER TRUMPET QUINTET" \
+  -F "size=1024x1024" \
+  -F "seed=101" \
+  -F "response_format=b64_json" \
+  | jq -r '.data[0].b64_json' | base64 -d > edited.png
+```
+
+### Option 2 — Multi-Turn Conversational Editing (`POST /v1/chat/completions`)
+
+In a multi-turn chat, send the conversation history including the previous assistant turn's inline `![Generated image](data:image/png;base64,...)` (or attach an `image_url` part directly in the user message). The server automatically carries forward the most recent image in the thread and applies the follow-up edit instruction while preserving the rest of the scene.

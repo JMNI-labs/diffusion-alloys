@@ -136,8 +136,9 @@ def _run_export_ingot(argv: Sequence[str]) -> int:
 
     import numpy as np
 
+    from diffusion_alloys.banner import print_export_banner
     from diffusion_alloys.components.compact import CompactMode
-    from diffusion_alloys.components.resolution import parse_resolution
+    from diffusion_alloys.components.resolutions import parse_resolution
     from diffusion_alloys.recipes.qwen_image_21_exporter import Qwen21ModelConfig
     from diffusion_alloys.recipes.qwen_image_21_metal4 import (
         ExecutableIngotBuildConfig,
@@ -210,6 +211,17 @@ def _run_export_ingot(argv: Sequence[str]) -> int:
         action="store_true",
         help="Disable fused AdaLN/SwiGLU+FWHT128 activation quantizers.",
     )
+    parser.add_argument(
+        "--no-editing",
+        action="store_true",
+        help="Export text-to-image only (omit Qwen3-VL ViT and 16x RGBA VAE encoder).",
+    )
+    parser.add_argument(
+        "--max-vision-patches",
+        type=int,
+        default=4096,
+        help="Maximum 16x16 vision/VAE patch budget for reference images (4096 = 1024x1024).",
+    )
     parsed = parser.parse_args(argv)
 
     try:
@@ -261,8 +273,20 @@ def _run_export_ingot(argv: Sequence[str]) -> int:
         compact_mode=CompactMode(parsed.compact),
         buckets=bucket_pairs,
         fuse_dit_pre_quant=not parsed.no_fuse_pre_quant,
+        enable_editing=not parsed.no_editing,
+        max_vision_patches=int(parsed.max_vision_patches),
     )
     out_dir = Path(parsed.output)
+    print_export_banner(
+        detail_line_1=(
+            f"Exporting {parsed.recipe} · arm={parsed.arm} · "
+            f"text={parsed.text_arm} · compact={parsed.compact}"
+        ),
+        detail_line_2=(
+            f"Buckets: {','.join(f'{w}x{h}' for w, h in bucket_pairs)} · "
+            f"edit={'on' if not parsed.no_editing else 'off'} -> {out_dir}"
+        ),
+    )
     exporter = RuntimeCoreExporter(device=_Apple10Profile())
     res = exporter.export(
         recipe_name=parsed.recipe,
