@@ -130,9 +130,205 @@ def _build_diagnostic_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _run_export_ingot(argv: Sequence[str]) -> int:
+    """Export a signed executable Metal 4 diffusion ingot directly via ``smelt`` + ``crucible``."""
+    from pathlib import Path
+
+    import numpy as np
+
+    from diffusion_alloys.components.compact import CompactMode
+    from diffusion_alloys.components.resolution import parse_resolution
+    from diffusion_alloys.recipes.qwen_image_21_exporter import Qwen21ModelConfig
+    from diffusion_alloys.recipes.qwen_image_21_metal4 import (
+        ExecutableIngotBuildConfig,
+        build_qwen21_executable_artifacts,
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="diffusion-alloys export-ingot",
+        description="Export a signed executable Metal 4 diffusion ingot for superalloy run.",
+    )
+    parser.add_argument(
+        "--recipe",
+        choices=("qwen_image_21_turbo",),
+        default="qwen_image_21_turbo",
+        help="Executable diffusion recipe to export.",
+    )
+    parser.add_argument("--grain-root", required=True, help="Path to the sibling grain checkout.")
+    parser.add_argument(
+        "--checkpoint",
+        default=None,
+        help="HuggingFace checkpoint directory (omit for seeded synthetic test export).",
+    )
+    parser.add_argument("--output", required=True, help="Destination directory for the signed ingot.")
+    parser.add_argument(
+        "--arm",
+        choices=("w8a8_rot", "w8a8_two_rot", "w8a8_g128", "bf16"),
+        default="w8a8_rot",
+        help="DiT quantization arm.",
+    )
+    parser.add_argument(
+        "--text-arm",
+        choices=("w8a8_two_rot", "bf16"),
+        default="w8a8_two_rot",
+        help="Text-encoder quantization arm.",
+    )
+    parser.add_argument(
+        "--buckets",
+        default="1024x1024,1280x768,768x1280,512x512",
+        help="Comma-separated WxH resolution buckets sharing one set of weights.",
+    )
+    parser.add_argument(
+        "--max-text-tokens",
+        type=int,
+        default=256,
+        help="Maximum prompt token capacity.",
+    )
+    parser.add_argument(
+        "--compact",
+        choices=("off", "scales", "auto", "max"),
+        default="auto",
+        help="Lossless weight compaction mode.",
+    )
+    parser.add_argument(
+        "--act-rms",
+        default=None,
+        help="Optional .npz file mapping DiT site names (e.g. b5.down) to calibrated activation RMS vectors.",
+    )
+    parser.add_argument(
+        "--publisher-id",
+        default="jmni-dev",
+        help="Publisher namespace embedded in the signed claim.",
+    )
+    parser.add_argument(
+        "--signing-key-hex",
+        default=None,
+        help="Optional 32-byte Ed25519 private key hex (generates a local keypair + dev_publisher.json if omitted).",
+    )
+    parser.add_argument(
+        "--no-fuse-pre-quant",
+        action="store_true",
+        help="Disable fused AdaLN/SwiGLU+FWHT128 activation quantizers.",
+    )
+    parsed = parser.parse_args(argv)
+
+    try:
+        import superalloy_crucible as crucible  # type: ignore[import-not-found]
+        from smelt.preparation.runtime_core import (  # type: ignore[import-not-found]
+            IngotOutputFormat,
+            RuntimeCoreExporter,
+        )
+        from smelt.preparation.tuning import M5_PRO_ROOFLINE_PROFILE  # type: ignore[import-not-found]
+    except ModuleNotFoundError as exc:
+        print(
+            f"diffusion-alloys export-ingot: missing runtime build dependency ({exc.name}). "
+            "Install superalloy 'smelt' and 'superalloy_crucible' first.",
+            file=sys.stderr,
+        )
+        return 2
+
+    bucket_pairs = tuple(
+        (res.width, res.height)
+        for token in parsed.buckets.split(",")
+        if token.strip()
+        for res in (parse_resolution(token.strip()),)
+    )
+    if not bucket_pairs:
+        raise ValueError("At least one WxH bucket must be supplied via --buckets")
+
+    act_rms_by_site = None
+    if parsed.act_rms is not None:
+        with np.load(Path(parsed.act_rms), allow_pickle=False) as npz:
+            act_rms_by_site = {k: npz[k].astype(np.float64) for k in npz.files}
+
+    generated_pk_hex: str | None = None
+    sk_hex = parsed.signing_key_hex
+    if sk_hex is None:
+        sk_hex, generated_pk_hex = crucible.generate_ed25519_keypair()
+
+    class _Apple10Profile:
+        name = M5_PRO_ROOFLINE_PROFILE.name
+        hw_model = M5_PRO_ROOFLINE_PROFILE.hw_model
+        gpu_family = M5_PRO_ROOFLINE_PROFILE.gpu_family
+        msl_version = M5_PRO_ROOFLINE_PROFILE.msl_version
+        submission = M5_PRO_ROOFLINE_PROFILE.submission
+        hardware_identity = "apple10"
+
+    ecfg = ExecutableIngotBuildConfig(
+        model=Qwen21ModelConfig(max_text_tokens=int(parsed.max_text_tokens)),
+        arm_name=parsed.arm,
+        text_arm=parsed.text_arm,
+        compact_mode=CompactMode(parsed.compact),
+        buckets=bucket_pairs,
+        fuse_dit_pre_quant=not parsed.no_fuse_pre_quant,
+    )
+    out_dir = Path(parsed.output)
+    exporter = RuntimeCoreExporter(device=_Apple10Profile())
+    res = exporter.export(
+        recipe_name=parsed.recipe,
+        arm_name=parsed.arm,
+        build_fn=lambda _loader, dev: build_qwen21_executable_artifacts(
+            grain_root=parsed.grain_root,
+            checkpoint_dir=parsed.checkpoint,
+            config=ecfg,
+            act_rms_by_site=act_rms_by_site,
+            device=dev,
+            signing_key_hex=sk_hex,
+            publisher_id=parsed.publisher_id,
+        ),
+        output_path=out_dir,
+        output_format=IngotOutputFormat.DIRECTORY,
+        signing_key_hex=sk_hex,
+        publisher_id=parsed.publisher_id,
+        use_crucible=True,
+        compact=parsed.compact,
+    )
+
+    if generated_pk_hex is not None:
+        trust_path = out_dir / "dev_publisher.json"
+        trust_path.write_text(
+            json.dumps(
+                {
+                    "publishers": [
+                        {
+                            "name": "Local Dev Publisher",
+                            "namespace": parsed.publisher_id,
+                            "public_key": generated_pk_hex,
+                            "development": False,
+                        }
+                    ]
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    total_bytes = sum(p.stat().st_size for p in out_dir.rglob("*") if p.is_file())
+    print(
+        json.dumps(
+            {
+                "output": str(out_dir),
+                "recipe": parsed.recipe,
+                "arm": parsed.arm,
+                "text_arm": parsed.text_arm,
+                "buckets": [f"{w}x{h}" for (w, h) in bucket_pairs],
+                "used_crucible": bool(res.used_crucible),
+                "emitted_files": len(res.emitted_files),
+                "total_bytes": total_bytes,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the ``diffusion-alloys`` console script."""
     args_list = list(sys.argv[1:] if argv is None else argv)
+
+    if args_list and args_list[0] == "export-ingot":
+        return _run_export_ingot(args_list[1:])
 
     if "--list-recipes" in args_list:
         parser = _build_diagnostic_parser()
