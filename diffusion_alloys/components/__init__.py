@@ -2,6 +2,17 @@
 
 from __future__ import annotations
 
+from diffusion_alloys.components.adapter import (
+    AdapterCorePlan,
+    AdapterExportReport,
+    AdapterTargetSpan,
+    LokrPatch,
+    LoraPatch,
+    bind_adapter_to_base_spans,
+    build_adapter_prepared_artifacts,
+    export_adapter_core,
+    parse_adapter_safetensors,
+)
 from diffusion_alloys.components.compact import (
     CODEC_BF16_EXP_PAIR_HUFF_V2,
     CODEC_E4M3_5B,
@@ -65,8 +76,12 @@ from diffusion_alloys.components.safetensors_io import (
     SafetensorEntry,
     SafetensorsReader,
     bf16_bytes_to_f32,
+    bf16_roundtrip_f32,
+    bf16_u16_to_f32,
     f32_to_bf16_bytes,
     f32_to_bf16_u16,
+    sha256_file,
+    write_safetensors_numpy,
     write_simple_safetensors,
 )
 from diffusion_alloys.components.state import (
@@ -99,6 +114,9 @@ from diffusion_alloys.components.vae_qwen21 import (
 )
 
 __all__ = [
+    "AdapterCorePlan",
+    "AdapterExportReport",
+    "AdapterTargetSpan",
     "BF16_ROW_ALIGN_ELEMS",
     "CODEC_BF16_EXP_PAIR_HUFF_V2",
     "CODEC_E4M3_5B",
@@ -116,6 +134,8 @@ __all__ = [
     "DiffusionStateLayout",
     "FWHT_BLOCK_SIZE",
     "FlowScheduleConfig",
+    "LokrPatch",
+    "LoraPatch",
     "PHILOX_M4x32_0",
     "PHILOX_M4x32_1",
     "PHILOX_ROUNDS",
@@ -144,11 +164,16 @@ __all__ = [
     "align_up_elems",
     "apply_cfg_fp64",
     "bf16_bytes_to_f32",
+    "bf16_roundtrip_f32",
+    "bf16_u16_to_f32",
+    "bind_adapter_to_base_spans",
+    "build_adapter_prepared_artifacts",
     "build_diffusion_state_layout",
     "build_shifted_sigma_table",
     "compute_rms_smoothquant_scales_fp64",
     "compute_smoothquant_scales_fp64",
     "euler_step_fp64",
+    "export_adapter_core",
     "f32_to_bf16_bytes",
     "f32_to_bf16_u16",
     "forward_rotated_w8a8_tier1_fp64",
@@ -157,6 +182,7 @@ __all__ = [
     "group_shared_denoise_buckets",
     "latent_token_count",
     "pack_conv2d_weight_for_im2col_bf16",
+    "parse_adapter_safetensors",
     "parse_resolution",
     "philox4x32_10",
     "philox_randn_fp64",
@@ -165,6 +191,7 @@ __all__ = [
     "quantize_rotated_w8a8_tier2_g128_fp64",
     "record_qwen21_vae_decode_program",
     "resolve_tensor_codec",
+    "sha256_file",
     "should_keep_bf16_for_outliers",
     "should_keep_bf16_sensitive",
     "snap_resolution",
@@ -177,5 +204,6 @@ __all__ = [
     "vae_rmsnorm_2d_fp64",
     "vae_unpack_latents_fp64",
     "vae_upsample2x_2d_fp64",
+    "write_safetensors_numpy",
     "write_simple_safetensors",
 ]
