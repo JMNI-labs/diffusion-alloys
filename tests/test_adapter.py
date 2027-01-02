@@ -42,19 +42,23 @@ from diffusion_alloys.components.adapter import (
     GRAIN_KERNEL_PATCH_COMMIT_BF16,
     PATCH_PROTOCOL_PHASES,
     apply_adapter_cohort_f32,
-    bf16_bytes_to_f32,
-    bf16_roundtrip_f32,
-    bf16_u16_to_f32,
     compute_sqnr_db,
     dequantize_affine_gs64,
-    f32_to_bf16_bytes,
-    f32_to_bf16_u16,
     load_base_manifest_spans,
     normalize_adapter_target_key,
     plan_adapter_patch_programs,
     quantize_affine_gs64,
     read_safetensors_f32,
     read_safetensors_header_validated,
+)
+from diffusion_alloys.components.safetensors_io import (
+    SafetensorsReader,
+    bf16_bytes_to_f32,
+    bf16_roundtrip_f32,
+    bf16_u16_to_f32,
+    f32_to_bf16_bytes,
+    f32_to_bf16_u16,
+    sha256_file,
     write_safetensors_numpy,
 )
 
@@ -124,6 +128,9 @@ def test_bf16_pure_numpy_codec_accuracy_and_bounds_checked_safetensors(tmp_path:
     header, header_len, file_bytes = read_safetensors_header_validated(st_path)
     assert header_len > 0 and file_bytes == nbytes
     assert set(header.keys()) == {"__metadata__", "alpha", "bf16_w", "f16_w"}
+    reader = SafetensorsReader(st_path)
+    assert reader.data_offset == 8 + header_len
+    assert sha256_file(st_path) == hashlib.sha256(st_path.read_bytes()).hexdigest()
 
     loaded, meta, dtypes = read_safetensors_f32(st_path)
     assert meta == {"author": "test"}
@@ -416,11 +423,11 @@ def test_bind_adapter_to_base_spans_staging_overlap_and_strict_rejection(tmp_pat
 # ---------------------------------------------------------------------------
 
 
-def test_patch_program_specs_use_100_percent_verbatim_grain67_kernels(tmp_path: Path) -> None:
-    assert ADAPTER_GRAIN_KERNELS == EXPECTED_GRAIN67_ENTRY_POINTS
-    assert GRAIN_ADAPTER_LIBRARY == "adapter_patch"
-    assert GRAIN_ADAPTER_THREADS_PER_TG == 128
-
+def _make_all_formats_adapter_fixture(
+    tmp_path: Path,
+    *,
+    base_alloc_ids: tuple[int, int, int, int, int, int, int] = (1, 2, 3, 4, 5, 6, 7),
+) -> tuple[Path, dict[str, AdapterTargetSpan]]:
     rng = np.random.default_rng(314)
     ckpt_path = tmp_path / "all_formats_adapter.safetensors"
     write_safetensors_numpy(
@@ -454,9 +461,10 @@ def test_patch_program_specs_use_100_percent_verbatim_grain67_kernels(tmp_path: 
         dtype="BF16",
     )
 
+    a1, a2, a3, a4, a5, a6, a7 = base_alloc_ids
     span_map = {
         "blocks.0.attn.to_q.weight": AdapterTargetSpan(
-            base_allocation_id=1,
+            base_allocation_id=a1,
             byte_offset=0,
             byte_length=64 * 128 * 2,
             shape=(64, 128),
@@ -464,38 +472,47 @@ def test_patch_program_specs_use_100_percent_verbatim_grain67_kernels(tmp_path: 
             base_payload_sha256="1" * 64,
         ),
         "blocks.0.mlp.mod_proj.weight": AdapterTargetSpan(
-            base_allocation_id=2,
+            base_allocation_id=a2,
             byte_offset=0,
             byte_length=96 * (128 // 64) * 12 * 4,
             shape=(96, 128),
             dtype="affine_6b_gs64",
             base_payload_sha256="2" * 64,
-            scales_allocation_id=3,
+            scales_allocation_id=a3,
             scales_byte_offset=0,
             scales_byte_length=96 * (128 // 64) * 2,
             scales_payload_sha256="3" * 64,
-            biases_allocation_id=4,
+            biases_allocation_id=a4,
             biases_byte_offset=0,
             biases_byte_length=96 * (128 // 64) * 2,
             biases_payload_sha256="4" * 64,
         ),
         "blocks.0.attn.to_v.weight": AdapterTargetSpan(
-            base_allocation_id=5,
+            base_allocation_id=a5,
             byte_offset=0,
             byte_length=64 * (128 // 64) * 8 * 4,
             shape=(64, 128),
             dtype="affine_4b_gs64",
             base_payload_sha256="5" * 64,
-            scales_allocation_id=6,
+            scales_allocation_id=a6,
             scales_byte_offset=0,
             scales_byte_length=64 * (128 // 64) * 2,
             scales_payload_sha256="6" * 64,
-            biases_allocation_id=7,
+            biases_allocation_id=a7,
             biases_byte_offset=0,
             biases_byte_length=64 * (128 // 64) * 2,
             biases_payload_sha256="7" * 64,
         ),
     }
+    return ckpt_path, span_map
+
+
+def test_patch_program_specs_use_100_percent_verbatim_grain67_kernels(tmp_path: Path) -> None:
+    assert ADAPTER_GRAIN_KERNELS == EXPECTED_GRAIN67_ENTRY_POINTS
+    assert GRAIN_ADAPTER_LIBRARY == "adapter_patch"
+    assert GRAIN_ADAPTER_THREADS_PER_TG == 128
+
+    ckpt_path, span_map = _make_all_formats_adapter_fixture(tmp_path)
 
     summary = parse_adapter_safetensors(ckpt_path)
     plan = bind_adapter_to_base_spans(summary, span_map, adapter_name="all-kernels")
@@ -560,38 +577,67 @@ def test_patch_program_specs_use_100_percent_verbatim_grain67_kernels(tmp_path: 
     ]
     assert [d.factor_group_index for d in mod_acc.dispatches] == [0, 1, 2]
 
-    # If `superalloy#64` smelt is available in this environment, verify full contract validation;
-    # otherwise verify build_adapter_prepared_artifacts fails clearly with a superalloy#64 hint.
-    try:
-        from smelt.preparation import AdapterInfoSpec, encode_serving_contract_pb
 
-        has_superalloy64 = AdapterInfoSpec is not None
-    except ImportError:
-        has_superalloy64 = False
-
-    if has_superalloy64:
-        art = build_adapter_prepared_artifacts(
+def test_build_adapter_prepared_artifacts_missing_smelt_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ckpt_path, span_map = _make_all_formats_adapter_fixture(tmp_path)
+    summary = parse_adapter_safetensors(ckpt_path)
+    monkeypatch.setitem(sys.modules, "smelt.preparation", None)
+    with pytest.raises(RuntimeError, match="superalloy#64"):
+        build_adapter_prepared_artifacts(
             summary,
             span_map,
             base_model_identity="base-diffusion-v1",
             adapter_name="all-kernels",
+        )
+
+
+def test_build_adapter_prepared_artifacts_superalloy64_contract(tmp_path: Path) -> None:
+    try:
+        from smelt.components.capacity import ProgramKind
+        from smelt.preparation import (
+            AdapterInfoSpec,
+            ValueSourceKind,
+            encode_serving_contract_pb,
+        )
+    except ImportError:
+        pytest.skip("requires superalloy#64 (AdapterInfoSpec / ProgramKind.PATCH_BEGIN)")
+    if (
+        AdapterInfoSpec is None
+        or not hasattr(ProgramKind, "PATCH_BEGIN")
+        or not hasattr(ValueSourceKind, "ADAPTER_SCALE")
+    ):
+        pytest.skip("requires superalloy#64 (AdapterInfoSpec / ProgramKind.PATCH_BEGIN)")
+
+    # Verify both dense low base IDs (1..7) and sparse/high base IDs (>4096) produce
+    # disjoint local + staging allocation IDs and pass full contract validation + protobuf encode.
+    for sub, base_ids in (
+        ("dense_low", (1, 2, 3, 4, 5, 6, 7)),
+        ("sparse_high", (1, 3, 10_000, 10_001, 50_000, 50_001, 50_002)),
+    ):
+        sub_dir = tmp_path / sub
+        sub_dir.mkdir()
+        ckpt_path, span_map = _make_all_formats_adapter_fixture(sub_dir, base_alloc_ids=base_ids)
+        summary = parse_adapter_safetensors(ckpt_path)
+        art = build_adapter_prepared_artifacts(
+            summary,
+            span_map,
+            base_model_identity="base-diffusion-v1",
+            adapter_name=f"all-kernels-{sub}",
             adapter_scale=0.75,
             packed_dtype="BF16",
         )
         assert art.contract.is_adapter_core() is True
         assert len(art.catalog.programs) == 9
         assert len(art.contract.adapter_base_spans) == 7  # 1 bf16 + 3 w6 + 3 w4
+        local_ids = {rec.id for rec in art.storage.exportable_allocations()}
+        assert local_ids.isdisjoint(set(base_ids))
+        assert art.contract.adapter.staging_allocation_id not in local_ids
+        assert art.contract.adapter.staging_allocation_id not in set(base_ids)
         art.contract.validate(art.storage)
         pb = encode_serving_contract_pb(art.contract)
         assert len(pb) > 0
-    else:
-        with pytest.raises(RuntimeError, match="superalloy#64"):
-            build_adapter_prepared_artifacts(
-                summary,
-                span_map,
-                base_model_identity="base-diffusion-v1",
-                adapter_name="all-kernels",
-            )
 
 
 # ---------------------------------------------------------------------------
@@ -808,14 +854,26 @@ def test_export_adapter_core_roundtrip_opsec_and_subprocess_isolation(tmp_path: 
     assert reloaded.patch_by_key("blocks.0.attn.to_v.weight").alpha_scale == pytest.approx(1.0)
     assert reloaded.metadata["adapter_name"] == "portrait-v1"
 
-    # Also test F16 packing.
-    report_f16 = export_adapter_core(
+    # Also test F32 packing and verify unsupported F16 is rejected so every exported
+    # plan is consumable by plan_adapter_patch_programs & build_adapter_prepared_artifacts.
+    report_f32 = export_adapter_core(
         adapter_path=adapter_path,
         base_manifest_path=base_manifest_path,
-        out_dir=tmp_path / "exported_f16",
-        packed_dtype="f16",
+        out_dir=tmp_path / "exported_f32",
+        packed_dtype="f32",
     )
-    assert report_f16.plan.packed_weights_dtype == "F16"
+    assert report_f32.plan.packed_weights_dtype == "F32"
+    reloaded_f32 = parse_adapter_safetensors(report_f32.weights_safetensors_path)
+    assert len(plan_adapter_patch_programs(report_f32.plan, reloaded_f32, packed_dtype="F32")) == 6
+
+    for bad_dtype in ("F16", "f16"):
+        with pytest.raises(ValueError, match="packed_dtype must be 'BF16' or 'F32'"):
+            export_adapter_core(
+                adapter_path=adapter_path,
+                base_manifest_path=base_manifest_path,
+                out_dir=tmp_path / f"exported_{bad_dtype}",
+                packed_dtype=bad_dtype,
+            )
 
     # Clean subprocess check: offline export must NEVER import heavy ML, sibling, or smelt modules.
     out_sub = tmp_path / "exported_sub"
@@ -882,6 +940,34 @@ def test_adapter_parser_validation_errors(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="Unrecognized or unsupported adapter tensor key"):
         parse_adapter_safetensors(unknown)
+
+    # Dead aliases removed (R1-S2).
+    for removed in ("_sha256_file", "load_adapter_patches", "plan_adapter_core"):
+        assert not hasattr(adapter_mod, removed)
+
+    # Mismatched LoKR bottleneck ranks when both w1 and w2 are factorized (R1-N4).
+    lokr_mismatch = tmp_path / "lokr_rank_mismatch.safetensors"
+    write_safetensors_numpy(
+        lokr_mismatch,
+        {
+            "diffusion_model.blocks.0.attn.to_k.lokr_w1_a": np.ones((8, 4), dtype=np.float32),
+            "diffusion_model.blocks.0.attn.to_k.lokr_w1_b": np.ones((4, 8), dtype=np.float32),
+            "diffusion_model.blocks.0.attn.to_k.lokr_w2_a": np.ones((8, 6), dtype=np.float32),
+            "diffusion_model.blocks.0.attn.to_k.lokr_w2_b": np.ones((6, 16), dtype=np.float32),
+        },
+        dtype="F32",
+    )
+    with pytest.raises(ValueError, match="mismatched factorized bottleneck ranks"):
+        parse_adapter_safetensors(lokr_mismatch)
+
+    # Non-finite weight guard in quantize_affine_gs64 (R1-SF5).
+    for bad_val in (np.nan, np.inf, -np.inf):
+        bad_w = np.zeros((4, 64), dtype=np.float32)
+        bad_w[1, 17] = bad_val
+        with pytest.raises(ValueError, match="non-finite weights"):
+            quantize_affine_gs64(bad_w, bits=6)
+        with pytest.raises(ValueError, match="non-finite weights"):
+            quantize_affine_gs64(bad_w, bits=4)
 
     ok_adapter = tmp_path / "ok.safetensors"
     write_safetensors_numpy(

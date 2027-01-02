@@ -8,8 +8,10 @@ bounds checking so ``diffusion-alloys`` stays 100% free of ``torch``,
 
 from __future__ import annotations
 
+import hashlib
 import json
 import struct
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 SAFETENSORS_MAX_HEADER_BYTES: int = 100 * 1024 * 1024  # 100 MiB hard ceiling
+_HASH_CHUNK_BYTES: int = 4 * 1024 * 1024
 
 _DTYPE_ITEMSIZE: dict[str, int] = {
     "BOOL": 1,
@@ -38,6 +41,7 @@ _DTYPE_ITEMSIZE: dict[str, int] = {
 }
 
 _NUMPY_DIRECT_DTYPES: dict[str, np.dtype[Any]] = {
+    "BOOL": np.dtype("?"),
     "U8": np.dtype("<u1"),
     "I8": np.dtype("<i1"),
     "U16": np.dtype("<u2"),
@@ -51,12 +55,22 @@ _NUMPY_DIRECT_DTYPES: dict[str, np.dtype[Any]] = {
     "F64": np.dtype("<f8"),
 }
 
+_NUMPY_TO_SAFETENSORS_DTYPE: dict[np.dtype[Any], str] = {
+    dt: tag for tag, dt in _NUMPY_DIRECT_DTYPES.items()
+}
+
 
 def bf16_bytes_to_f32(raw: bytes | memoryview, shape: tuple[int, ...]) -> NDArray[np.float32]:
     """Decode raw little-endian ``BF16`` bytes into an exact ``float32`` NumPy array."""
     u16 = np.frombuffer(raw, dtype="<u2").reshape(shape)
     u32 = u16.astype(np.uint32) << np.uint32(16)
     return u32.view(np.float32)
+
+
+def bf16_u16_to_f32(u16: NDArray[np.uint16]) -> NDArray[np.float32]:
+    """Decode raw little-endian BF16 ``uint16`` values to exact ``float32``."""
+    arr = np.ascontiguousarray(u16, dtype="<u2")
+    return bf16_bytes_to_f32(arr.tobytes(), arr.shape)
 
 
 def f32_to_bf16_u16(arr: NDArray[np.floating]) -> NDArray[np.uint16]:
@@ -76,6 +90,24 @@ def f32_to_bf16_u16(arr: NDArray[np.floating]) -> NDArray[np.uint16]:
 def f32_to_bf16_bytes(arr: NDArray[np.floating]) -> bytes:
     """Convert a floating-point NumPy array directly to little-endian ``BF16`` bytes."""
     return f32_to_bf16_u16(arr).astype("<u2", copy=False).tobytes()
+
+
+def bf16_roundtrip_f32(arr: NDArray[np.floating[Any]]) -> NDArray[np.float32]:
+    """Round a floating-point array to BF16 precision and return as ``float32``."""
+    return bf16_u16_to_f32(f32_to_bf16_u16(arr))
+
+
+def sha256_file(path: str | Path) -> str:
+    """Compute streaming SHA-256 hex digest of a file in 4 MiB chunks."""
+    p = Path(path)
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        while True:
+            chunk = fh.read(_HASH_CHUNK_BYTES)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +197,11 @@ class SafetensorsReader:
                 data_start=start,
                 data_end=end,
             )
+
+    @property
+    def data_offset(self) -> int:
+        """Byte offset in the file where tensor payload data begins (``8 + header_len``)."""
+        return self._data_offset
 
     def keys(self) -> tuple[str, ...]:
         return tuple(self._entries.keys())
@@ -308,13 +345,56 @@ def write_simple_safetensors(
     return out
 
 
+def write_safetensors_numpy(
+    path: str | Path,
+    tensors: Mapping[str, NDArray[Any]],
+    *,
+    dtype: str | None = None,
+    dtype_overrides: Mapping[str, str] | None = None,
+    metadata: Mapping[str, str] | None = None,
+) -> int:
+    """Write NumPy arrays to a deterministic ``.safetensors`` file via :func:`write_simple_safetensors`."""
+    overrides = dtype_overrides or {}
+    packed: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
+    for key in sorted(tensors.keys()):
+        arr = np.asarray(tensors[key])
+        target_tag = overrides.get(key, dtype)
+        if target_tag is None:
+            le_dtype = np.dtype(arr.dtype).newbyteorder("<")
+            if le_dtype not in _NUMPY_TO_SAFETENSORS_DTYPE:
+                raise ValueError(f"Unsupported NumPy dtype {arr.dtype} for tensor {key!r}")
+            target_tag = _NUMPY_TO_SAFETENSORS_DTYPE[le_dtype]
+        else:
+            target_tag = target_tag.upper()
+
+        if target_tag == "BF16":
+            raw_bytes = f32_to_bf16_bytes(arr.astype(np.float32, copy=False))
+        else:
+            np_dtype = _NUMPY_DIRECT_DTYPES.get(target_tag)
+            if np_dtype is None:
+                raise ValueError(
+                    f"Unsupported safetensors write dtype {target_tag!r} for tensor {key!r}"
+                )
+            raw_bytes = np.ascontiguousarray(arr, dtype=np_dtype).tobytes()
+
+        packed[key] = (target_tag, tuple(int(d) for d in arr.shape), raw_bytes)
+
+    meta_dict = {str(k): str(v) for k, v in sorted(metadata.items())} if metadata else None
+    out = write_simple_safetensors(path, packed, metadata=meta_dict)
+    return out.stat().st_size
+
+
 __all__ = [
     "CheckpointTensorStore",
     "SAFETENSORS_MAX_HEADER_BYTES",
     "SafetensorEntry",
     "SafetensorsReader",
     "bf16_bytes_to_f32",
+    "bf16_roundtrip_f32",
+    "bf16_u16_to_f32",
     "f32_to_bf16_bytes",
     "f32_to_bf16_u16",
+    "sha256_file",
+    "write_safetensors_numpy",
     "write_simple_safetensors",
 ]

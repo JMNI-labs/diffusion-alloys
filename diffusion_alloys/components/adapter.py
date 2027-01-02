@@ -16,7 +16,6 @@ Strictly offline-isolated:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import re
@@ -32,66 +31,13 @@ from numpy.typing import NDArray
 from diffusion_alloys.components.safetensors_io import (
     SafetensorsReader,
     bf16_bytes_to_f32,
+    bf16_roundtrip_f32,
+    bf16_u16_to_f32,
     f32_to_bf16_bytes,
     f32_to_bf16_u16,
-    write_simple_safetensors,
+    sha256_file,
+    write_safetensors_numpy,
 )
-
-_HASH_CHUNK_BYTES: int = 4 * 1024 * 1024
-
-_NUMPY_TO_SAFETENSORS_DTYPE: dict[np.dtype[Any], str] = {
-    np.dtype(np.bool_): "BOOL",
-    np.dtype(np.uint8): "U8",
-    np.dtype(np.int8): "I8",
-    np.dtype(np.uint16): "U16",
-    np.dtype(np.int16): "I16",
-    np.dtype(np.float16): "F16",
-    np.dtype(np.uint32): "U32",
-    np.dtype(np.int32): "I32",
-    np.dtype(np.float32): "F32",
-    np.dtype(np.uint64): "U64",
-    np.dtype(np.int64): "I64",
-    np.dtype(np.float64): "F64",
-}
-
-_SAFETENSORS_WRITE_DTYPES: dict[str, str | None] = {
-    "BOOL": "?",
-    "U8": "<u1",
-    "I8": "<i1",
-    "U16": "<u2",
-    "I16": "<i2",
-    "F16": "<f2",
-    "BF16": None,
-    "U32": "<u4",
-    "I32": "<i4",
-    "F32": "<f4",
-    "U64": "<u8",
-    "I64": "<i8",
-    "F64": "<f8",
-}
-
-
-def bf16_u16_to_f32(u16: NDArray[np.uint16]) -> NDArray[np.float32]:
-    """Decode raw little-endian BF16 ``uint16`` values to exact ``float32``."""
-    arr = np.ascontiguousarray(u16, dtype="<u2")
-    return bf16_bytes_to_f32(arr.tobytes(), arr.shape)
-
-
-def bf16_roundtrip_f32(arr: NDArray[np.floating[Any]]) -> NDArray[np.float32]:
-    """Round a floating-point array to BF16 precision and return as ``float32``."""
-    return bf16_u16_to_f32(f32_to_bf16_u16(arr))
-
-
-def sha256_file(path: Path) -> str:
-    """Compute streaming SHA-256 hex digest of a file in 4 MiB chunks."""
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while True:
-            chunk = fh.read(_HASH_CHUNK_BYTES)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def read_safetensors_header_validated(
@@ -113,7 +59,7 @@ def read_safetensors_header_validated(
             "data_offsets": [ent.data_start, ent.data_end],
         }
     file_bytes = reader.path.stat().st_size
-    header_len = reader._data_offset - 8
+    header_len = reader.data_offset - 8
     return header, header_len, file_bytes
 
 
@@ -129,56 +75,10 @@ def read_safetensors_f32(
         source_dtypes[key] = ent.dtype
         if ent.dtype in ("BF16", "F32", "F16", "F64"):
             tensors[key] = reader.read_f32(key)
-        elif ent.dtype == "BOOL":
-            tensors[key] = (
-                np.frombuffer(reader.read_raw(key), dtype="?")
-                .reshape(ent.shape)
-                .astype(np.float32, copy=True)
-            )
         else:
             tensors[key] = reader.read_array(key).astype(np.float32, copy=True)
     return tensors, dict(reader.metadata), source_dtypes
 
-
-def write_safetensors_numpy(
-    path: str | Path,
-    tensors: Mapping[str, NDArray[Any]],
-    *,
-    dtype: str | None = None,
-    dtype_overrides: Mapping[str, str] | None = None,
-    metadata: Mapping[str, str] | None = None,
-) -> int:
-    """Write NumPy arrays to a deterministic ``.safetensors`` file via :func:`write_simple_safetensors`."""
-    overrides = dtype_overrides or {}
-    packed: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
-    for key in sorted(tensors.keys()):
-        arr = np.asarray(tensors[key])
-        target_tag = overrides.get(key, dtype)
-        if target_tag is None:
-            native = np.dtype(arr.dtype)
-            if native not in _NUMPY_TO_SAFETENSORS_DTYPE:
-                raise ValueError(f"Unsupported NumPy dtype {native} for tensor {key!r}")
-            target_tag = _NUMPY_TO_SAFETENSORS_DTYPE[native]
-        else:
-            target_tag = target_tag.upper()
-
-        if target_tag not in _SAFETENSORS_WRITE_DTYPES:
-            raise ValueError(
-                f"Unsupported safetensors write dtype {target_tag!r} for tensor {key!r}"
-            )
-
-        if target_tag == "BF16":
-            raw_bytes = f32_to_bf16_bytes(arr.astype(np.float32, copy=False))
-        else:
-            np_dtype_str = _SAFETENSORS_WRITE_DTYPES[target_tag]
-            assert np_dtype_str is not None
-            raw_bytes = np.ascontiguousarray(arr, dtype=np_dtype_str).tobytes()
-
-        packed[key] = (target_tag, tuple(int(d) for d in arr.shape), raw_bytes)
-
-    meta_dict = {str(k): str(v) for k, v in sorted(metadata.items())} if metadata else None
-    out = write_simple_safetensors(path, packed, metadata=meta_dict)
-    return out.stat().st_size
 
 ADAPTER_CORE_PLAN_SCHEMA: str = "superalloy.adapter_core_plan.v1"
 ADAPTER_WEIGHTS_SCHEMA: str = "superalloy.adapter_weights.v1"
@@ -223,8 +123,6 @@ GRAIN_ADAPTER_FLAG_AB_BF16: int = 1 << 1
 _BEGIN_COMMIT_STRUCT = struct.Struct("<8I")  # GrainAdapterBeginCommitParams (32 B)
 _LORA_ACCUM_STRUCT = struct.Struct("<8If3I")  # GrainAdapterLoraAccumParams (48 B)
 _LOKR_ACCUM_STRUCT = struct.Struct("<10IfI")  # GrainAdapterLokrAccumParams (48 B)
-
-_sha256_file = sha256_file
 
 # Wrapper and denoiser root prefixes stripped during canonical key normalization.
 _STRIP_DOT_PREFIXES: tuple[str, ...] = (
@@ -645,6 +543,12 @@ class LokrPatch:
             )
         self._validate_factor("w1", self.w1, self.w1_a, self.w1_b)
         self._validate_factor("w2", self.w2, self.w2_a, self.w2_b)
+        if self.w1_a is not None and self.w2_a is not None:
+            if self.w1_a.shape[1] != self.w2_a.shape[1]:
+                raise ValueError(
+                    f"LokrPatch {self.target_key!r} has mismatched factorized bottleneck ranks: "
+                    f"w1_a rank {self.w1_a.shape[1]} != w2_a rank {self.w2_a.shape[1]}"
+                )
 
     def _validate_factor(
         self,
@@ -701,7 +605,12 @@ class LokrPatch:
 
     @property
     def rank(self) -> int:
-        """Low-rank bottleneck dimension (0 for full unfactorized Kronecker factors)."""
+        """Low-rank bottleneck dimension (0 for full unfactorized Kronecker factors).
+
+        Follows the LyCORIS LoKR convention: returns the shared bottleneck rank when
+        both ``w1`` and ``w2`` are factorized (enforced equal in ``__post_init__``),
+        or the sole factorized factor's bottleneck rank when only one is decomposed.
+        """
         if self.w2_a is not None:
             return int(self.w2_a.shape[1])
         if self.w1_a is not None:
@@ -1022,9 +931,6 @@ def parse_adapter_safetensors(path: str | Path) -> AdapterCheckpointSummary:
         source_dtypes=dict(sorted(dtype_counts.items())),
         sha256_hex=sha256_file(p),
     )
-
-
-load_adapter_patches = parse_adapter_safetensors
 
 
 # ---------------------------------------------------------------------------
@@ -1572,9 +1478,6 @@ def bind_adapter_to_base_spans(
     )
 
 
-plan_adapter_core = bind_adapter_to_base_spans
-
-
 # ---------------------------------------------------------------------------
 # Offline Program Specification & `smelt` PreparedBuildArtifacts Builder
 # ---------------------------------------------------------------------------
@@ -1627,7 +1530,9 @@ def plan_adapter_patch_programs(
     tg = (GRAIN_ADAPTER_THREADS_PER_TG, 1, 1)
 
     for idx, span in enumerate(plan.spans):
-        patch = patch_by_adapter_key[span.adapter_key]
+        patch = patch_by_adapter_key.get(span.adapter_key)
+        if patch is None:
+            patch = patch_by_adapter_key[span.target_key]
         n_out, k_in = span.shape
         base_dtype = _canonicalize_base_dtype(span.base_dtype)
         safe_id = f"t{idx:04d}"
@@ -1973,29 +1878,52 @@ def build_adapter_prepared_artifacts(
         span_base_ids.append((w_alloc_id, s_alloc_id, b_alloc_id))
 
     # Build local CoreStorage with IDs guaranteed disjoint from base_alloc_ids.
+    # CoreStorage (superalloy#64) assigns sequential positive IDs starting at 1
+    # without a public start_id/reserve_ids parameter, and excludes retired
+    # TRANSIENT allocations from exportable_allocations(). Skip only colliding
+    # IDs via scoped retired transients before each local allocation so local
+    # IDs are guaranteed disjoint from every base_allocation_id regardless of
+    # sparsity or magnitude.
     storage = CoreStorage(rank=0)
-    small_base_ids = [bid for bid in base_alloc_ids if bid <= 4096]
-    if small_base_ids:
-        target_pad = max(small_base_ids)
-        with storage.transient_scope("reserve_base_allocation_ids") as scope:
-            pad_idx = 0
-            while True:
-                rec = scope.allocate(f"_reserve_base_id_{pad_idx}", 128)
-                pad_idx += 1
-                if rec.id >= target_pad:
-                    break
+    next_alloc_id = 1
+    skip_idx = 0
+
+    def _skip_colliding_base_ids() -> None:
+        nonlocal next_alloc_id, skip_idx
+        if next_alloc_id not in base_alloc_ids:
+            return
+        with storage.transient_scope(f"skip_base_ids_{skip_idx}") as scope:
+            while next_alloc_id in base_alloc_ids:
+                rec = scope.allocate(f"_skip_base_id_{skip_idx}", 128)
+                skip_idx += 1
+                next_alloc_id = rec.id + 1
+
+    def _alloc_retained_disjoint(
+        name: str, nbytes: int, *, dtype: str
+    ) -> Any:
+        nonlocal next_alloc_id
+        _skip_colliding_base_ids()
+        rec = storage.allocate_retained(name, nbytes, dtype=dtype)
+        next_alloc_id = rec.id + 1
+        if rec.id in base_alloc_ids:
+            raise ValueError(
+                f"Retained adapter allocation {name!r} ID {rec.id} collided with base allocations"
+            )
+        return rec
 
     def _alloc_persistent_disjoint(
         name: str, payload: bytes, *, storage_dtype: str, shape: tuple[int, ...]
     ) -> Any:
+        nonlocal next_alloc_id
+        _skip_colliding_base_ids()
         padded = _pad_to_page(payload)
         rec = storage.allocate_persistent(
             name, len(padded), dtype=storage_dtype, shape=shape
         )
+        next_alloc_id = rec.id + 1
         if rec.id in base_alloc_ids:
             raise ValueError(
-                f"Adapter local allocation ID {rec.id} collided with base allocation IDs; "
-                "base_allocation_id must be <= 4096 or non-overlapping with local IDs"
+                f"Adapter local allocation {name!r} ID {rec.id} collided with base allocation IDs"
             )
         return rec, padded
 
@@ -2003,11 +1931,7 @@ def build_adapter_prepared_artifacts(
     elem_bytes = 2 if dtype_upper == "BF16" else 4
     weight_payloads: dict[str, bytes] = {}
 
-    scale_alloc = storage.allocate_retained("adapter.scale", 256, dtype="fp32")
-    if scale_alloc.id in base_alloc_ids:
-        raise ValueError(
-            f"Retained adapter scale allocation ID {scale_alloc.id} collided with base allocations"
-        )
+    scale_alloc = _alloc_retained_disjoint("adapter.scale", 256, dtype="fp32")
 
     factor_allocs: list[tuple[Any, Any, int, int]] = []
     for idx, span in enumerate(plan.spans):
@@ -2245,9 +2169,9 @@ def export_adapter_core(
       zero internal kernel or hardware metadata).
     """
     dtype_upper = packed_dtype.upper()
-    if dtype_upper not in ("BF16", "F16", "F32"):
+    if dtype_upper not in ("BF16", "F32"):
         raise ValueError(
-            f"packed_dtype must be one of 'BF16', 'F16', or 'F32'; got {packed_dtype!r}"
+            f"packed_dtype must be 'BF16' or 'F32'; got {packed_dtype!r}"
         )
 
     summary = parse_adapter_safetensors(adapter_path)
@@ -2397,6 +2321,8 @@ def quantize_affine_gs64(
     n, k = w.shape
     if k <= 0 or (k % group_size) != 0:
         raise ValueError(f"K={k} must be a positive multiple of group_size={group_size}")
+    if not np.all(np.isfinite(w)):
+        raise ValueError("quantize_affine_gs64 received non-finite weights (NaN/Inf)")
 
     qmax = float((1 << bits) - 1)
     groups = w.reshape(n, k // group_size, group_size)
@@ -2586,14 +2512,12 @@ __all__ = [
     "export_adapter_core",
     "f32_to_bf16_bytes",
     "f32_to_bf16_u16",
-    "load_adapter_patches",
     "load_base_manifest_spans",
     "normalize_adapter_target_key",
     "pack_adapter_begin_commit_params",
     "pack_adapter_lokr_accum_params",
     "pack_adapter_lora_accum_params",
     "parse_adapter_safetensors",
-    "plan_adapter_core",
     "plan_adapter_patch_programs",
     "quantize_affine_gs64",
     "read_safetensors_f32",

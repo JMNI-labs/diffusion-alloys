@@ -76,8 +76,12 @@ from diffusion_alloys.components.safetensors_io import (
     SafetensorEntry,
     SafetensorsReader,
     bf16_bytes_to_f32,
+    bf16_roundtrip_f32,
+    bf16_u16_to_f32,
     f32_to_bf16_bytes,
     f32_to_bf16_u16,
+    sha256_file,
+    write_safetensors_numpy,
     write_simple_safetensors,
 )
 from diffusion_alloys.components.state import (
@@ -160,6 +164,8 @@ __all__ = [
     "align_up_elems",
     "apply_cfg_fp64",
     "bf16_bytes_to_f32",
+    "bf16_roundtrip_f32",
+    "bf16_u16_to_f32",
     "bind_adapter_to_base_spans",
     "build_adapter_prepared_artifacts",
     "build_diffusion_state_layout",
@@ -185,6 +191,7 @@ __all__ = [
     "quantize_rotated_w8a8_tier2_g128_fp64",
     "record_qwen21_vae_decode_program",
     "resolve_tensor_codec",
+    "sha256_file",
     "should_keep_bf16_for_outliers",
     "should_keep_bf16_sensitive",
     "snap_resolution",
@@ -197,5 +204,6 @@ __all__ = [
     "vae_rmsnorm_2d_fp64",
     "vae_unpack_latents_fp64",
     "vae_upsample2x_2d_fp64",
+    "write_safetensors_numpy",
     "write_simple_safetensors",
 ]
