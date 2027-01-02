@@ -7,6 +7,7 @@ and zero plugin discovery.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -96,13 +97,15 @@ class Magi2Geometry:
 
     def audio_token_count(self, bucket: ResolutionBucket) -> int:
         fps = bucket.fps or 24.0
+        sample_rate = bucket.audio_sample_rate or MAGI2_AUDIO_VAE_SPEC.sample_rate_hz
         duration_s = max(bucket.frames / fps, 1.0 / fps)
-        # EAR_VAE runs at ~50 latent frames/sec (44.1 kHz / 882 hop).
-        return max(1, int(round(duration_s * 50.0)))
+        # Derived directly from EAR_VAE sample rate / hop_length (44.1 kHz / 1024 = 43.06640625 Hz).
+        latent_rate_hz = sample_rate / MAGI2_AUDIO_VAE_SPEC.hop_length
+        return max(1, math.ceil(duration_s * latent_rate_hz))
 
     def audio_sample_count(self, bucket: ResolutionBucket) -> int:
         fps = bucket.fps or 24.0
-        sample_rate = bucket.audio_sample_rate or 44_100
+        sample_rate = bucket.audio_sample_rate or MAGI2_AUDIO_VAE_SPEC.sample_rate_hz
         duration_s = max(bucket.frames / fps, 1.0 / fps)
         return max(1, int(round(duration_s * sample_rate)))
 
@@ -189,7 +192,20 @@ class Magi2AudioVaeSpec:
     latent_dim: int = 64
     sample_rate_hz: int = 44_100
     channels: int = 2
+    upsample_strides: tuple[int, ...] = (8, 4, 4, 4, 2)
     hop_length: int = 1024
+
+    def __post_init__(self) -> None:
+        stride_product = math.prod(self.upsample_strides)
+        if self.hop_length <= 0 or self.hop_length != stride_product:
+            raise ValueError(
+                f"Magi2AudioVaeSpec.hop_length ({self.hop_length}) must equal "
+                f"product of upsample_strides {self.upsample_strides} ({stride_product})"
+            )
+
+    @property
+    def latent_rate_hz(self) -> float:
+        return self.sample_rate_hz / self.hop_length
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -197,6 +213,7 @@ class Magi2AudioVaeSpec:
             "latent_dim": self.latent_dim,
             "sample_rate_hz": self.sample_rate_hz,
             "channels": self.channels,
+            "upsample_strides": list(self.upsample_strides),
             "hop_length": self.hop_length,
         }
 

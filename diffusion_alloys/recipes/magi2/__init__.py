@@ -2,6 +2,7 @@
 
 from diffusion_alloys.recipes.magi2.exporter import (
     ExportedSlabRecord,
+    Magi2AdapterBundleRecord,
     Magi2ExportReport,
     SafetensorsShardSummary,
     export_magi2_diffusion_core,
@@ -42,6 +43,7 @@ __all__ = [
     "MAGI2_SAGE2_PIPELINE_KERNELS",
     "MAGI2_VIDEO_VAE_KERNELS",
     "MAGI2_VIDEO_VAE_SPEC",
+    "Magi2AdapterBundleRecord",
     "Magi2AudioVaeSpec",
     "Magi2ExportReport",
     "Magi2Geometry",

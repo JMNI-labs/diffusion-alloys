@@ -205,8 +205,9 @@ def build_prepared_artifacts(
       ``IterationBounds(8, 16, 32)``, ``MediaPixelFormat.RGB8``,
       ``AudioPcmFormat.PCM_F32LE``) with full ``DIFFUSION_ENCODE``,
       ``DIFFUSION_DENOISE``, and ``DIFFUSION_DECODE`` coverage across all buckets,
-    - 40 orthogonal ``TieredSlabDesc`` external per-layer slabs (4 dense + 36 MoE)
-      with dual 16 KiB-aligned ping-pong ``slab_staging_allocation_ids`` and
+    - 41 orthogonal ``TieredSlabDesc`` external slabs (40 per-layer slabs: 4 dense
+      + 36 MoE, plus 1 pinned ``weights.adapters`` slab) with dual 16 KiB-aligned
+      ping-pong ``slab_staging_allocation_ids`` and
       ``ValueSourceKind.TIERED_SLAB_SLOT`` bindings,
     - Multi-modal 256 B-aligned ``STATE_ROWS`` layout (row 0 null + active slots),
     - 100% verbatim ``grain`` library/entry-point dispatches (``main`` + ``#65``
@@ -349,11 +350,18 @@ def build_prepared_artifacts(
     max_aud_bytes = max(spec.audio_output_bytes for _, _, spec, _ in bucket_specs)
 
     storage = CoreStorage(rank=0)
-    # Persistent adapters (patchify, unpatchify, timestep, text/audio projections).
+    adapters_slab_id = geometry.num_layers
+    # Persistent adapters (patchify, unpatchify, timestep, text/audio projections),
+    # bound 1:1 to pinned TieredSlabDesc[adapters_slab_id] (`adapters.safetensors`).
     adapters_alloc = storage.allocate_persistent(
         "weights.adapters",
         slab_plan.adapters_bytes,
         dtype="bf16",
+        metadata={
+            "tiered_slab_id": adapters_slab_id,
+            "shard_filename": "adapters.safetensors",
+            "pin_resident": True,
+        },
     )
     # Retained runtime ABI buffers & ping-pong external slab staging slots.
     scalars_alloc = storage.allocate_retained(
@@ -902,7 +910,7 @@ def build_prepared_artifacts(
         default_output_format="mp4",
     )
 
-    tiered_slabs = tuple(
+    layer_slabs = tuple(
         TieredSlabDesc(
             id=s.slab_id,
             name=s.name,
@@ -914,6 +922,16 @@ def build_prepared_artifacts(
         )
         for s in slab_plan.slabs
     )
+    adapters_slab = TieredSlabDesc(
+        id=adapters_slab_id,
+        name=adapters_alloc.name,
+        layer_index=adapters_slab_id,
+        byte_length=slab_plan.adapters_bytes,
+        shard_filename="adapters.safetensors",
+        data_offset=0,
+        pin_resident=True,
+    )
+    tiered_slabs = (*layer_slabs, adapters_slab)
 
     smelt_regions = tuple(
         StateRegion(r.name, r.offset_bytes, r.aligned_size_bytes)
@@ -973,6 +991,13 @@ def build_prepared_artifacts(
         inspection_summary={
             "serving_residency_limit_bytes": working_set,
             "tiered_slab_plan": slab_plan.to_dict(),
+            "adapters_slab": {
+                "slab_id": adapters_slab.id,
+                "allocation_name": adapters_alloc.name,
+                "shard_filename": adapters_slab.shard_filename,
+                "byte_length": adapters_slab.byte_length,
+                "pin_resident": adapters_slab.pin_resident,
+            },
             "state_layout": state_layout.to_dict(),
             "shared_bucket_token_counts": list(bucket_groups.keys()),
             "moe_kernels": [gate_up_kernel, down_kernel],

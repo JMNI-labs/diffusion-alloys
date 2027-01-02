@@ -4,11 +4,13 @@ Packages an on-disk MAGI-2 checkpoint directory (``layer_00..39.safetensors`` +
 ``adapters.safetensors``) into a verified ``superalloy`` diffusion core bundle:
 - ``serving_contract.pb``: Contract-v4 ``ServingContract`` protobuf with
   orthogonal 16 KiB-aligned ``TieredSlabDesc`` entries and real SHA-256 digests,
-- ``slabs/layer_XX.safetensors``: 16 KiB-aligned external slab files (symlinked
-  when already page-aligned, or zero-padded to a 16 KiB boundary otherwise),
+- ``slabs/layer_XX.safetensors`` & ``adapters.safetensors``: 16 KiB-aligned
+  external slab files (symlinked when already page-aligned and allowed, or
+  zero-padded to a 16 KiB boundary otherwise),
 - ``manifest.json``: OpSec-clean public bundle manifest containing only model
-  identity, arm metadata, slab digests, and public VAE architecture geometry
-  (zero internal kernel names, tile sizes, or hardware roofline numbers).
+  identity, arm metadata, pinned ``adapters_shard`` and per-layer slab digests,
+  and public VAE architecture geometry (zero internal kernel names, tile sizes,
+  or hardware roofline numbers).
 
 Strictly offline-isolated: zero imports of ``torch``, ``diffusers``,
 ``transformers``, ``mlx``, or ``alloys``, and zero environment-variable toggles.
@@ -19,7 +21,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -47,8 +48,34 @@ class SafetensorsShardSummary:
     file_bytes: int
     aligned_bytes: int
     tensor_count: int
-    header_bytes: int
-    sample_keys: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Magi2AdapterBundleRecord:
+    """Exported 16 KiB-aligned pinned ``adapters.safetensors`` bundle shard record."""
+
+    slab_id: int
+    allocation_name: str
+    relative_path: str
+    source_bytes: int
+    byte_length: int
+    tensor_count: int
+    sha256_hex: str
+    pin_resident: bool
+    symlinked: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "slab_id": self.slab_id,
+            "allocation_name": self.allocation_name,
+            "relative_path": self.relative_path,
+            "source_bytes": self.source_bytes,
+            "byte_length": self.byte_length,
+            "tensor_count": self.tensor_count,
+            "sha256_hex": self.sha256_hex,
+            "pin_resident": self.pin_resident,
+            "symlinked": self.symlinked,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +123,7 @@ class Magi2ExportReport:
     total_aligned_bytes: int
     resident_slab_count: int
     streamed_slab_count: int
+    adapters_shard: Magi2AdapterBundleRecord | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -111,6 +139,9 @@ class Magi2ExportReport:
             "streamed_slab_count": self.streamed_slab_count,
             "video_vae_spec": MAGI2_VIDEO_VAE_SPEC.to_dict(),
             "audio_vae_spec": MAGI2_AUDIO_VAE_SPEC.to_dict(),
+            "adapters_shard": (
+                self.adapters_shard.to_dict() if self.adapters_shard is not None else None
+            ),
             "slabs": [s.to_dict() for s in self.slabs],
         }
 
@@ -131,14 +162,11 @@ def read_safetensors_header(path: str | Path) -> SafetensorsShardSummary:
     """Read and validate a ``.safetensors`` file header and data_offsets bounds."""
     reader = SafetensorsReader(path)
     file_bytes = reader.path.stat().st_size
-    tensor_keys = reader.keys()
     return SafetensorsShardSummary(
         path=reader.path,
         file_bytes=file_bytes,
         aligned_bytes=align_up(file_bytes, INGOT_PAGE_ALIGN_BYTES),
-        tensor_count=len(tensor_keys),
-        header_bytes=reader._data_offset - 8,
-        sample_keys=tensor_keys[:4],
+        tensor_count=len(reader.keys()),
     )
 
 
@@ -192,9 +220,10 @@ def export_magi2_diffusion_core(
 ) -> Magi2ExportReport:
     """Export a validated 16 KiB-aligned MAGI-2 diffusion core bundle for ``superalloy``.
 
-    Reads headers of all 40 ``layer_00..39.safetensors`` shards in ``ckpt_dir``,
-    stages 16 KiB-aligned external slabs under ``out_dir/slabs/`` with optional
-    streaming SHA-256 digests, updates every ``TieredSlabDesc`` in the
+    Reads headers of all 40 ``layer_00..39.safetensors`` shards plus
+    ``adapters.safetensors`` in ``ckpt_dir``, stages 16 KiB-aligned external
+    slabs under ``out_dir/slabs/`` and ``out_dir/adapters.safetensors`` with
+    optional streaming SHA-256 digests, updates every ``TieredSlabDesc`` in the
     Contract-v4 ``ServingContractSpec``, and writes ``serving_contract.pb`` +
     OpSec-clean ``manifest.json``.
     """
@@ -207,27 +236,16 @@ def export_magi2_diffusion_core(
     if not ckpt_path.is_dir():
         raise FileNotFoundError(f"Checkpoint directory not found: {ckpt_path}")
 
-    # Validate all 40 layer shards before touching out_dir.
+    # Validate all 40 layer shards and adapters.safetensors before touching out_dir.
     summaries: dict[int, SafetensorsShardSummary] = {}
     for layer_idx in range(geometry.num_layers):
         shard_path = ckpt_path / f"layer_{layer_idx:02d}.safetensors"
         summaries[layer_idx] = read_safetensors_header(shard_path)
+    adapters_summary = read_safetensors_header(ckpt_path / "adapters.safetensors")
 
-    # Also stage adapters.safetensors if present (symlinked or copied into out_dir).
     out_path.mkdir(parents=True, exist_ok=True)
     slabs_dir = out_path / "slabs"
     slabs_dir.mkdir(parents=True, exist_ok=True)
-
-    adapters_src = ckpt_path / "adapters.safetensors"
-    if adapters_src.is_file():
-        read_safetensors_header(adapters_src)
-        adapters_dst = out_path / "adapters.safetensors"
-        if adapters_dst.exists() or adapters_dst.is_symlink():
-            adapters_dst.unlink()
-        if allow_symlink:
-            os.symlink(adapters_src.resolve(), adapters_dst)
-        else:
-            shutil.copy2(adapters_src, adapters_dst)
 
     artifacts = build_prepared_artifacts(
         arm_name=arm_name,
@@ -238,9 +256,45 @@ def export_magi2_diffusion_core(
 
     exported_records: list[ExportedSlabRecord] = []
     updated_slab_descs: list[TieredSlabDesc] = []
+    adapters_record: Magi2AdapterBundleRecord | None = None
     total_aligned_bytes = 0
 
     for desc in artifacts.contract.tiered_slabs:
+        if desc.name == "weights.adapters":
+            rel_path = "adapters.safetensors"
+            dst_path = out_path / rel_path
+            src_b, aligned_b, sha_hex, symlinked = _stage_aligned_slab(
+                adapters_summary.path,
+                dst_path,
+                allow_symlink=allow_symlink,
+                compute_sha256=compute_sha256,
+            )
+            total_aligned_bytes += aligned_b
+            new_desc = TieredSlabDesc(
+                id=desc.id,
+                name=desc.name,
+                layer_index=desc.layer_index,
+                byte_length=aligned_b,
+                shard_filename=rel_path,
+                data_offset=0,
+                shard_sha256=sha_hex,
+                pin_resident=True,
+            )
+            new_desc.validate()
+            updated_slab_descs.append(new_desc)
+            adapters_record = Magi2AdapterBundleRecord(
+                slab_id=desc.id,
+                allocation_name=desc.name,
+                relative_path=rel_path,
+                source_bytes=src_b,
+                byte_length=aligned_b,
+                tensor_count=adapters_summary.tensor_count,
+                sha256_hex=sha_hex,
+                pin_resident=True,
+                symlinked=symlinked,
+            )
+            continue
+
         layer_idx = desc.layer_index
         summary = summaries[layer_idx]
         rel_path = f"slabs/layer_{layer_idx:02d}.safetensors"
@@ -279,6 +333,9 @@ def export_magi2_diffusion_core(
             )
         )
 
+    if adapters_record is None:
+        raise RuntimeError("Prepared MAGI-2 contract is missing pinned weights.adapters slab")
+
     final_contract = replace(artifacts.contract, tiered_slabs=tuple(updated_slab_descs))
     final_contract.validate(artifacts.storage)
 
@@ -301,6 +358,7 @@ def export_magi2_diffusion_core(
         total_aligned_bytes=total_aligned_bytes,
         resident_slab_count=resident_count,
         streamed_slab_count=streamed_count,
+        adapters_shard=adapters_record,
     )
     manifest_payload: dict[str, Any] = report.to_dict()
     manifest_payload["working_set_bytes"] = working_set_bytes

@@ -419,6 +419,7 @@ def test_full_roadmap_registry_completeness_and_smelt_compatibility() -> None:
     assert magi2.audio_vae_architecture == "EAR_VAE"
     assert magi2.iteration_bounds.supports_cfg is False
     assert magi2.iteration_bounds.default_shift == 7.0
+    assert magi2.compact_profile.scale_codec == CODEC_BF16_EXP_PAIR_HUFF_V2
     assert [a.name for a in magi2.quant_arms] == [
         "w6a16_sage2",
         "w6a16_bf16",

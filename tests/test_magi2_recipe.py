@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
+import math
 import re
 import struct
 from pathlib import Path
@@ -11,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from diffusion_alloys.cli import main as cli_main
+from diffusion_alloys.components.compact import CODEC_BF16_EXP_PAIR_HUFF_V2
 from diffusion_alloys.recipes import MAGI2_RECIPE, get_recipe
 from diffusion_alloys.recipes.magi2 import (
     M5_ULTRA_256GB_HARDWARE_PROFILE,
@@ -23,6 +26,8 @@ from diffusion_alloys.recipes.magi2 import (
     MAGI2_VIDEO_VAE_KERNELS,
     MAGI2_VIDEO_VAE_SPEC,
     ExportedSlabRecord,
+    Magi2AdapterBundleRecord,
+    Magi2AudioVaeSpec,
     Magi2ExportReport,
     build_magi2_state_layout,
     build_prepared_artifacts,
@@ -121,8 +126,8 @@ def _assert_opsec_clean(text: str, *, context: str) -> None:
 
 def _require_orthogonal_slabs_smelt():
     prep = pytest.importorskip("smelt.preparation")
-    fields = getattr(prep.ServingContractSpec, "__dataclass_fields__", {})
-    if "slab_staging_allocation_ids" not in fields or "diffusion" not in fields:
+    params = inspect.signature(prep.ServingContractSpec).parameters
+    if "slab_staging_allocation_ids" not in params or "diffusion" not in params:
         pytest.skip(
             "Requires superalloy Contract v4 + orthogonal tiered-slabs (superalloy#60)"
         )
@@ -137,6 +142,31 @@ def test_magi2_geometry_and_tiered_slab_plan_m5_ultra() -> None:
     assert MAGI2_GEOMETRY.supports_cfg is False
     assert MAGI2_GEOMETRY.video_shift == 7.0
     assert MAGI2_GEOMETRY.audio_shift == 3.0
+
+    # EAR_VAE hop_length must equal product of upsample strides (8*4*4*4*2 = 1024)
+    # and audio_token_count must be derived directly from sample_rate / hop_length.
+    assert MAGI2_AUDIO_VAE_SPEC.sample_rate_hz == 44_100
+    assert MAGI2_AUDIO_VAE_SPEC.upsample_strides == (8, 4, 4, 4, 2)
+    assert MAGI2_AUDIO_VAE_SPEC.hop_length == 1024
+    assert math.prod(MAGI2_AUDIO_VAE_SPEC.upsample_strides) == MAGI2_AUDIO_VAE_SPEC.hop_length
+    assert MAGI2_AUDIO_VAE_SPEC.latent_rate_hz == pytest.approx(44_100 / 1024)
+    for bucket in MAGI2_RECIPE.resolution_buckets:
+        fps = bucket.fps or 24.0
+        sample_rate = bucket.audio_sample_rate or MAGI2_AUDIO_VAE_SPEC.sample_rate_hz
+        duration_s = max(bucket.frames / fps, 1.0 / fps)
+        expected_audio_tokens = max(
+            1, math.ceil(duration_s * (sample_rate / MAGI2_AUDIO_VAE_SPEC.hop_length))
+        )
+        assert MAGI2_GEOMETRY.audio_token_count(bucket) == expected_audio_tokens
+        assert (
+            MAGI2_GEOMETRY.audio_token_count(bucket) * MAGI2_AUDIO_VAE_SPEC.hop_length
+            >= MAGI2_GEOMETRY.audio_sample_count(bucket)
+        )
+    with pytest.raises(ValueError, match="product of upsample_strides"):
+        Magi2AudioVaeSpec(upsample_strides=(8, 4, 4, 4, 2), hop_length=882)
+
+    # Compact profile must compress BF16 scale blocks using BF16-ExpPairHuff-v2.
+    assert MAGI2_RECIPE.compact_profile.scale_codec == CODEC_BF16_EXP_PAIR_HUFF_V2
 
     # 6-bit affine group-64 MoE on 256 GB M5 Ultra working set:
     # All 4 dense layers + prefix of MoE layers pinned resident; rest streamed.
@@ -235,9 +265,20 @@ def test_magi2_quant_arms_honest_and_opsec_clean() -> None:
                 symlinked=True,
             ),
         ),
-        total_aligned_bytes=16_384,
+        total_aligned_bytes=32_768,
         resident_slab_count=1,
         streamed_slab_count=0,
+        adapters_shard=Magi2AdapterBundleRecord(
+            slab_id=40,
+            allocation_name="weights.adapters",
+            relative_path="adapters.safetensors",
+            source_bytes=16_384,
+            byte_length=16_384,
+            tensor_count=2,
+            sha256_hex="a" * 64,
+            pin_resident=True,
+            symlinked=True,
+        ),
     )
     _assert_opsec_clean(
         json.dumps(synthetic_report.to_dict(), sort_keys=True),
@@ -319,6 +360,8 @@ def test_magi2_safetensors_header_validation(tmp_path: Path) -> None:
     assert summary.tensor_count == 1
     assert summary.file_bytes == 8 + len(good_header) + 64
     assert summary.aligned_bytes == 16_384
+    assert not hasattr(summary, "header_bytes")
+    assert not hasattr(summary, "sample_keys")
 
     # Out-of-bounds offset rejected.
     bad_header = json.dumps(
@@ -391,9 +434,20 @@ def test_magi2_build_prepared_artifacts_contract_v4_and_orthogonal_slabs() -> No
         assert diff.requires_text_encoder is True
         assert diff.supports_negative_prompt is False
 
-        # Orthogonal superalloy#60 tiered slabs checks
-        assert len(contract.tiered_slabs) == 40
+        # Orthogonal superalloy#60 tiered slabs checks (40 layers + 1 pinned weights.adapters)
+        assert len(contract.tiered_slabs) == 41
         assert len(contract.slab_staging_allocation_ids) == 2
+        adapters_slab = contract.tiered_slabs[40]
+        assert adapters_slab.id == 40
+        assert adapters_slab.layer_index == 40
+        assert adapters_slab.name == "weights.adapters"
+        assert adapters_slab.shard_filename == "adapters.safetensors"
+        assert adapters_slab.pin_resident is True
+        adapters_alloc = art.storage.by_name("weights.adapters")
+        assert adapters_slab.byte_length == adapters_alloc.nbytes
+        assert adapters_alloc.metadata["tiered_slab_id"] == 40
+        assert adapters_alloc.metadata["shard_filename"] == "adapters.safetensors"
+        assert art.inspection_summary["adapters_slab"]["slab_id"] == 40
 
         # Full Contract v4 triad (3 buckets x encode/denoise/decode = 9 programs)
         assert len(art.catalog.programs) == 9
@@ -446,7 +500,7 @@ def test_magi2_build_prepared_artifacts_contract_v4_and_orthogonal_slabs() -> No
         fields = _pb_iter_fields(pb)
         tag27 = [v for fno, wt, v in fields if fno == 27 and wt == 2]
         tag28 = [v for fno, wt, v in fields if fno == 28 and wt == 2]
-        assert len(tag27) == 40
+        assert len(tag27) == 41
         assert len(tag28) == 1
 
 
@@ -465,30 +519,83 @@ def test_magi2_cli_plan_subcommand(capsys) -> None:
     assert "diffusion_denoise" in out
 
 
-def test_magi2_export_diffusion_core_16k_alignment_sha256_and_manifest_opsec(
-    tmp_path: Path,
-) -> None:
-    _require_orthogonal_slabs_smelt()
+def _write_synthetic_safetensors(path: Path, payload: bytes, *, key: str = "w") -> None:
+    header = json.dumps(
+        {
+            key: {
+                "dtype": "U8",
+                "shape": [len(payload)],
+                "data_offsets": [0, len(payload)],
+            }
+        }
+    ).encode("utf-8")
+    raw = struct.pack("<Q", len(header)) + header + payload
+    path.write_bytes(raw)
 
-    assert MAGI2_VIDEO_VAE_SPEC.z_dim == 48
-    assert MAGI2_AUDIO_VAE_SPEC.sample_rate_hz == 44_100
 
-    # Create a synthetic 40-layer checkpoint with intentionally unaligned safetensors sizes.
-    ckpt_dir = tmp_path / "ckpt_q6"
-    ckpt_dir.mkdir()
-    for layer_idx in range(40):
-        payload = bytes([(layer_idx + i) & 0xFF for i in range(64)])
+def _write_aligned_synthetic_safetensors(path: Path, *, seed: int = 0) -> None:
+    """Create a valid ``.safetensors`` file whose exact size is 16 KiB."""
+    # Pick payload size so that 8 + len(header) + len(payload) == 16_384.
+    base_len = 16_000
+    header = json.dumps(
+        {"w": {"dtype": "U8", "shape": [base_len], "data_offsets": [0, base_len]}}
+    ).encode("utf-8")
+    exact_payload_len = 16_384 - 8 - len(header)
+    header = json.dumps(
+        {
+            "w": {
+                "dtype": "U8",
+                "shape": [exact_payload_len],
+                "data_offsets": [0, exact_payload_len],
+            }
+        }
+    ).encode("utf-8")
+    # Adjust if digit width changed by 1.
+    while 8 + len(header) + exact_payload_len != 16_384:
+        exact_payload_len = 16_384 - 8 - len(header)
         header = json.dumps(
             {
                 "w": {
                     "dtype": "U8",
-                    "shape": [64],
-                    "data_offsets": [0, 64],
+                    "shape": [exact_payload_len],
+                    "data_offsets": [0, exact_payload_len],
                 }
             }
         ).encode("utf-8")
-        raw = struct.pack("<Q", len(header)) + header + payload
-        (ckpt_dir / f"layer_{layer_idx:02d}.safetensors").write_bytes(raw)
+    payload = bytes([(seed + i) & 0xFF for i in range(exact_payload_len)])
+    raw = struct.pack("<Q", len(header)) + header + payload
+    assert len(raw) == 16_384
+    path.write_bytes(raw)
+
+
+def test_magi2_export_diffusion_core_16k_alignment_sha256_and_manifest_opsec(
+    tmp_path: Path,
+) -> None:
+    _require_orthogonal_slabs_smelt()
+    from smelt.preparation.contract import _pb_iter_fields
+
+    assert MAGI2_VIDEO_VAE_SPEC.z_dim == 48
+    assert MAGI2_AUDIO_VAE_SPEC.sample_rate_hz == 44_100
+    assert MAGI2_AUDIO_VAE_SPEC.hop_length == 1024
+
+    # Create a synthetic 40-layer + adapters checkpoint with intentionally unaligned sizes.
+    ckpt_dir = tmp_path / "ckpt_q6"
+    ckpt_dir.mkdir()
+    for layer_idx in range(40):
+        payload = bytes([(layer_idx + i) & 0xFF for i in range(64)])
+        _write_synthetic_safetensors(ckpt_dir / f"layer_{layer_idx:02d}.safetensors", payload)
+
+    # Missing adapters.safetensors must fail fast before creating out_dir.
+    out_missing = tmp_path / "out_missing_adapters"
+    with pytest.raises(FileNotFoundError, match="adapters.safetensors"):
+        export_magi2_diffusion_core(ckpt_dir=ckpt_dir, out_dir=out_missing)
+    assert not out_missing.exists()
+
+    _write_synthetic_safetensors(
+        ckpt_dir / "adapters.safetensors",
+        bytes([(0xA5 + i) & 0xFF for i in range(128)]),
+        key="patchify.weight",
+    )
 
     out_dir = tmp_path / "exported_core"
     report = export_magi2_diffusion_core(
@@ -501,8 +608,25 @@ def test_magi2_export_diffusion_core_16k_alignment_sha256_and_manifest_opsec(
     assert report.arm_name == "w6a16_sage2"
     assert report.model_id == "sand-ai/MAGI-2"
     assert len(report.slabs) == 40
+    assert report.adapters_shard is not None
+    assert report.adapters_shard.slab_id == 40
+    assert report.adapters_shard.allocation_name == "weights.adapters"
+    assert report.adapters_shard.relative_path == "adapters.safetensors"
+    assert report.adapters_shard.byte_length == 16_384
+    assert report.adapters_shard.tensor_count == 1
+    assert report.adapters_shard.pin_resident is True
+    assert report.adapters_shard.symlinked is False
+    adapters_file = out_dir / report.adapters_shard.relative_path
+    assert adapters_file.is_file()
+    assert adapters_file.stat().st_size == 16_384
+    assert (
+        report.adapters_shard.sha256_hex
+        == hashlib.sha256(adapters_file.read_bytes()).hexdigest()
+    )
     assert report.contract_pb_path.is_file()
     assert report.contract_pb_path.stat().st_size > 1024
+    pb_fields = _pb_iter_fields(report.contract_pb_path.read_bytes())
+    assert len([v for fno, wt, v in pb_fields if fno == 27 and wt == 2]) == 41
     assert report.manifest_json_path.is_file()
 
     # OpSec gate on the actually exported manifest.json!
@@ -511,8 +635,11 @@ def test_magi2_export_diffusion_core_16k_alignment_sha256_and_manifest_opsec(
     manifest = json.loads(manifest_text)
     assert manifest["arm_name"] == "w6a16_sage2"
     assert len(manifest["slabs"]) == 40
+    assert manifest["adapters_shard"] == report.adapters_shard.to_dict()
     assert manifest["video_vae_spec"]["architecture"] == "Wan2.2_VAE"
     assert manifest["audio_vae_spec"]["architecture"] == "EAR_VAE"
+    assert manifest["audio_vae_spec"]["hop_length"] == 1024
+    assert manifest["audio_vae_spec"]["upsample_strides"] == [8, 4, 4, 4, 2]
     assert "metal_kernels" not in manifest["video_vae_spec"]
     assert "metal_kernels" not in manifest["audio_vae_spec"]
 
@@ -525,3 +652,58 @@ def test_magi2_export_diffusion_core_16k_alignment_sha256_and_manifest_opsec(
         assert slab.sha256_hex == hashlib.sha256(slab_file.read_bytes()).hexdigest()
         summary = read_safetensors_header(slab_file)
         assert summary.tensor_count == 1
+
+
+def test_magi2_export_diffusion_core_no_sha256_and_no_symlink(tmp_path: Path) -> None:
+    """Verify ``compute_sha256=False`` and ``allow_symlink=False`` even on aligned shards."""
+    _require_orthogonal_slabs_smelt()
+
+    ckpt_dir = tmp_path / "ckpt_aligned"
+    ckpt_dir.mkdir()
+    for layer_idx in range(40):
+        _write_aligned_synthetic_safetensors(
+            ckpt_dir / f"layer_{layer_idx:02d}.safetensors",
+            seed=layer_idx,
+        )
+    _write_aligned_synthetic_safetensors(ckpt_dir / "adapters.safetensors", seed=99)
+
+    out_copy = tmp_path / "exported_copy_no_hash"
+    report_copy = export_magi2_diffusion_core(
+        ckpt_dir=ckpt_dir,
+        out_dir=out_copy,
+        arm_name="w6a16_bf16",
+        allow_symlink=False,
+        compute_sha256=False,
+    )
+    assert len(report_copy.slabs) == 40
+    assert report_copy.adapters_shard is not None
+    assert report_copy.adapters_shard.sha256_hex == ""
+    assert report_copy.adapters_shard.symlinked is False
+    assert not (out_copy / "adapters.safetensors").is_symlink()
+    assert (out_copy / "adapters.safetensors").stat().st_size == 16_384
+    for slab in report_copy.slabs:
+        dst = out_copy / slab.relative_path
+        assert slab.sha256_hex == ""
+        assert slab.symlinked is False
+        assert not dst.is_symlink()
+        assert dst.stat().st_size == 16_384
+
+    manifest = json.loads(report_copy.manifest_json_path.read_text(encoding="utf-8"))
+    _assert_opsec_clean(json.dumps(manifest, sort_keys=True), context="no-sha256 manifest.json")
+    assert manifest["adapters_shard"]["sha256_hex"] == ""
+    assert manifest["adapters_shard"]["symlinked"] is False
+
+    # Contrast with allow_symlink=True on already-16 KiB-aligned shards: symlinks used.
+    out_sym = tmp_path / "exported_symlink_no_hash"
+    report_sym = export_magi2_diffusion_core(
+        ckpt_dir=ckpt_dir,
+        out_dir=out_sym,
+        arm_name="w6a16_bf16",
+        allow_symlink=True,
+        compute_sha256=False,
+    )
+    assert report_sym.adapters_shard is not None
+    assert report_sym.adapters_shard.symlinked is True
+    assert report_sym.adapters_shard.sha256_hex == ""
+    assert (out_sym / "adapters.safetensors").is_symlink()
+    assert all(s.symlinked and s.sha256_hex == "" for s in report_sym.slabs)
