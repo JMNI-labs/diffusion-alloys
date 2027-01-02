@@ -86,6 +86,22 @@ def test_safetensors_io_bf16_roundtrip_and_sharded_store(tmp_path: Path) -> None
     assert np.allclose(store.read_f32("layer0.bias"), w1, atol=0.0)
 
 
+def test_safetensors_store_rejects_shard_path_traversal(tmp_path: Path) -> None:
+    outside = tmp_path / "secret.safetensors"
+    write_simple_safetensors(
+        outside,
+        {"x": ("F32", (2,), np.zeros(2, dtype="<f4").tobytes())},
+    )
+    ckpt_dir = tmp_path / "checkpoint"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"x": "../secret.safetensors"}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="escapes checkpoint root"):
+        CheckpointTensorStore(ckpt_dir)
+
+
 # ---------------------------------------------------------------------------
 # 2. AutoencoderKLQwenImage21 (64ch 16x RGBA VAE) FP64 reference & packer
 # ---------------------------------------------------------------------------
@@ -250,6 +266,47 @@ def test_pack_qwen21_checkpoint_weights_fuses_and_promotes_outliers(tmp_path: Pa
     assert len(payloads["dit.turbo_sigmas_f32"]) == 9 * 4
 
 
+def test_pack_qwen21_checkpoint_weights_rejects_missing_required_vae_tensor(tmp_path: Path) -> None:
+    rng = np.random.default_rng(123)
+    dit_dir = tmp_path / "transformer"
+    vae_dir = tmp_path / "vae"
+    dit_dir.mkdir(parents=True)
+    vae_dir.mkdir(parents=True)
+
+    dit_tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
+    for name, shape in (
+        ("img_in.weight", (128, 64)),
+        ("txt_in.text_norm.weight", (128,)),
+        ("txt_in.in_layer.weight", (128, 128)),
+        ("txt_in.out_layer.weight", (128, 128)),
+        ("time_text_embed.timestep_embedder.linear_1.weight", (128, 256)),
+        ("time_text_embed.timestep_embedder.linear_2.weight", (128, 128)),
+        ("modulation.1.weight", (512, 128)),
+        ("norm_out.linear.weight", (128, 128)),
+        ("proj_out.weight", (64, 128)),
+    ):
+        dit_tensors[name] = ("BF16", shape, f32_to_bf16_bytes(rng.standard_normal(shape).astype(np.float32)))
+    write_simple_safetensors(dit_dir / "diffusion_pytorch_model.safetensors", dit_tensors)
+
+    # Write a VAE file missing required conv/norm weights
+    write_simple_safetensors(
+        vae_dir / "diffusion_pytorch_model.safetensors",
+        {"post_quant_conv.bias": ("F32", (8,), np.zeros(8, dtype="<f4").tobytes())},
+    )
+    tiny_vae = Qwen21VaeConfig(
+        decoder_base_dim=4,
+        z_dim=8,
+        out_channels=4,
+        dim_mult=(1, 2),
+        num_res_blocks=1,
+        temperal_upsample=(False,),
+        scale_factor_spatial=2,
+    )
+    cfg = Qwen21ModelConfig(dit_num_layers=0, vae=tiny_vae)
+    with pytest.raises(KeyError, match="Missing required VAE checkpoint tensor"):
+        pack_qwen21_checkpoint_weights(tmp_path, arm_name="bf16", config=cfg)
+
+
 # ---------------------------------------------------------------------------
 # 4. Full Contract-v4 smelt 9-Stage Exporter & CLI Integration
 # ---------------------------------------------------------------------------
@@ -344,3 +401,126 @@ def test_diffusion_alloys_cli_plan_via_real_smelt(capsys) -> None:
     assert "dit_flash_attn_nax_bf16_d128" in out
     assert "vae_dup_up2x_2d_bf16" in out
     assert "vae_rgb8_pack_clamped_u8" in out
+
+
+@pytest.mark.skipif(not _has_smelt(), reason="superalloy smelt package not on PYTHONPATH")
+def test_qwen21_recorded_programs_verify_offsets_dataflow_and_vae_scratch() -> None:
+    """Regression test for R1-B1, R1-B2, and R1-B3:
+    - Real non-zero per-tensor weight offsets (no aliasing across layers/projections)
+    - Distinct Q/K/V and AdaLN modulation offsets
+    - Complete STATE_ROWS dataflow (latent_f32 init, txt_proj_bf16 -> prefix KV -> denoise)
+    - Dynamic VAE scratch sizing (including full-res 288ch stage and short dim_mult)
+    - Full VAE op parity (latent unpack, conv bias+scatter, ResBlock add, mid-attention)
+    """
+    from diffusion_alloys.recipes.qwen_image_21_exporter import build_prepared_artifacts
+
+    # 1. Production 1024x1024 check: verify VAE scratch covers 288ch full-res stage (up_blocks.3/4)
+    arts = build_prepared_artifacts(
+        arm_name="w8a8_rot",
+        buckets=((1024, 1024),),
+        compact="auto",
+    )
+    state_id = arts.storage.by_name("state.rows").id
+    dit_w_id = arts.storage.by_name("weights.dit").id
+    txt_w_id = arts.storage.by_name("weights.text_encoder").id
+    scratch_alloc = arts.storage.scratch_arena_allocation
+    assert scratch_alloc is not None
+
+    enc = arts.catalog.get("qwen21_encode_1024x1024")
+    den = arts.catalog.get("qwen21_denoise_1024x1024")
+    dec = arts.catalog.get("qwen21_decode_1024x1024")
+
+    # R1-B1: Peak VAE feature map is dims[4]=288 at 1024x1024 -> 288 * 1024 * 1024 * 2 = 603,979,776 B per slot
+    min_full_res_feat_bytes = 288 * 1024 * 1024 * 2
+    assert scratch_alloc.nbytes >= 5 * min_full_res_feat_bytes
+
+    # R1-B2: VAE decode emits latent unpack, scatter+bias, mid-block attention, and ResBlock residual add
+    dec_kernels = {op.entry_point for op in dec.ops if getattr(op, "entry_point", None)}
+    assert "vae_latent_unscale_pack_bf16" in dec_kernels
+    assert "vae_im2col_strip_2d_bf16" in dec_kernels
+    assert "vae_scatter_strip_bias_bf16" in dec_kernels
+    assert "vae_mid_attn_bf16" in dec_kernels
+    assert "vae_add_inplace_bf16" in dec_kernels
+
+    # R1-B3: Zero aliased weight offsets across distinct text layers and DiT layers
+    text_qkv_offs = [
+        b.byte_offset
+        for op in enc.ops
+        if getattr(op, "label", "").endswith(".qkv") and getattr(op, "label", "").startswith("text_encoder.")
+        for b in op.bindings
+        if b.allocation_id == txt_w_id
+    ]
+    assert len(text_qkv_offs) == 36
+    assert len(set(text_qkv_offs)) == 36
+    assert all(off > 0 for off in text_qkv_offs)
+
+    dit_qkv_offs = [
+        b.byte_offset
+        for op in den.ops
+        if getattr(op, "label", "").endswith(".qkv.w8a8_rot")
+        for b in op.bindings
+        if b.allocation_id == dit_w_id and b.slot == 1
+    ]
+    assert len(dit_qkv_offs) == 32
+    assert len(set(dit_qkv_offs)) == 32
+    assert all(off > 0 for off in dit_qkv_offs)
+
+    # Distinct Q/K/V offsets on every attention dispatch
+    for op in den.ops:
+        if getattr(op, "entry_point", "") == "dit_flash_attn_nax_bf16_d128":
+            qkv_offs = [b.byte_offset for b in op.bindings[:3]]
+            assert len(set(qkv_offs)) == 3
+
+    # Distinct AdaLN scale1/gate1/scale2/gate2 offsets in block 0
+    b0_adaln_offs = [
+        op.bindings[3].byte_offset
+        for op in den.ops
+        if getattr(op, "label", "") in ("dit.b0.adaln1", "dit.b0.adaln2")
+    ]
+    b0_gate_offs = [
+        op.bindings[2].byte_offset
+        for op in den.ops
+        if getattr(op, "label", "") in ("dit.b0.gated_res_attn", "dit.b0.gated_res_mlp")
+    ]
+    assert len(set(b0_adaln_offs + b0_gate_offs)) == 4
+
+    # STATE_ROWS dataflow: encode initializes latent_f32 and writes prefix_kv; denoise reads prefix_kv
+    region_by_name = {r.name: r for r in arts.contract.continuation.regions}
+    enc_state_offs = {
+        b.byte_offset
+        for op in enc.ops
+        for b in getattr(op, "bindings", ())
+        if b.allocation_id == state_id
+    }
+    den_state_offs = {
+        b.byte_offset
+        for op in den.ops
+        for b in getattr(op, "bindings", ())
+        if b.allocation_id == state_id
+    }
+    assert region_by_name["latent_f32"].offset_bytes in enc_state_offs
+    assert region_by_name["txt_proj_bf16"].offset_bytes in enc_state_offs
+    assert region_by_name["prefix_kv_k_bf16"].offset_bytes in enc_state_offs
+    assert region_by_name["prefix_kv_v_bf16"].offset_bytes in enc_state_offs
+    assert region_by_name["prefix_kv_k_bf16"].offset_bytes in den_state_offs
+    assert region_by_name["prefix_kv_v_bf16"].offset_bytes in den_state_offs
+
+    # R1-B1 edge case: shorter dim_mult=(1, 2) must not raise IndexError
+    short_vae = Qwen21VaeConfig(
+        decoder_base_dim=8,
+        z_dim=8,
+        out_channels=4,
+        dim_mult=(1, 2),
+        num_res_blocks=1,
+        temperal_upsample=(False,),
+        scale_factor_spatial=2,
+    )
+    short_cfg = Qwen21ModelConfig(dit_num_layers=1, text_num_layers=1, max_text_tokens=16, vae=short_vae)
+    short_arts = build_prepared_artifacts(
+        arm_name="bf16",
+        buckets=((32, 32),),
+        config=short_cfg,
+    )
+    assert short_arts.catalog.get("qwen21_encode_32x32") is not None
+    assert short_arts.catalog.get("qwen21_denoise_32x32") is not None
+    assert short_arts.catalog.get("qwen21_decode_32x32") is not None

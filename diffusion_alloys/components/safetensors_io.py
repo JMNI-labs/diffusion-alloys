@@ -222,6 +222,7 @@ class CheckpointTensorStore:
         self._readers: dict[Path, SafetensorsReader] = {}
         self._weight_map: dict[str, Path] = {}
 
+        root_resolved = self.directory.resolve()
         index_candidates = sorted(self.directory.glob("*.safetensors.index.json"))
         if index_candidates:
             index_data = json.loads(index_candidates[0].read_text(encoding="utf-8"))
@@ -229,7 +230,12 @@ class CheckpointTensorStore:
             if not isinstance(wmap, dict) or not wmap:
                 raise ValueError(f"Empty or malformed weight_map in {index_candidates[0]}")
             for tensor_name, shard_rel in wmap.items():
-                shard_path = (self.directory / str(shard_rel)).resolve()
+                shard_path = (root_resolved / str(shard_rel)).resolve()
+                if not shard_path.is_relative_to(root_resolved):
+                    raise ValueError(
+                        f"Shard path {shard_rel!r} for tensor {tensor_name!r} "
+                        f"escapes checkpoint root {root_resolved}"
+                    )
                 if not shard_path.is_file():
                     raise FileNotFoundError(f"Missing shard {shard_path} for tensor {tensor_name!r}")
                 self._weight_map[str(tensor_name)] = shard_path

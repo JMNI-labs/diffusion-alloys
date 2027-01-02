@@ -499,6 +499,9 @@ def vae_decoder_forward_fp64(
     return x, vae_pack_rgba8_u8(x)
 
 
+VAE_IM2COL_STRIP_ROWS: int = 128
+
+
 def record_qwen21_vae_decode_program(
     recorder: ProgramRecorder,
     *,
@@ -512,16 +515,19 @@ def record_qwen21_vae_decode_program(
     params_alloc_id: int,
     scratch_alloc_id: int,
     media_out_alloc_id: int,
-    scalars_alloc_id: int,
 ) -> dict[str, Any]:
     """Record the complete symbolic Metal 4 ``DIFFUSION_DECODE`` program for ``AutoencoderKLQwenImage21``.
 
-    Uses exact ``grain`` MSL 4.1 entry points:
-    - ``vae_rmsnorm_silu_2d_bf16``
-    - ``vae_im2col_2d_bf16`` + ``gemm_bf16_out_128x64``
-    - ``vae_upsample2x_2d_bf16``
-    - ``vae_dup_up2x_2d_bf16`` (``add_to_dst=1``)
-    - ``vae_rgb8_pack_clamped_u8`` (``C=4`` RGBA8)
+    Matches ``vae_decoder_forward_fp64`` operation-for-operation:
+    - Latent unpack & denormalization (``vae_latent_unscale_pack_bf16``)
+    - Channel-first per-pixel RMSNorm + SiLU (``vae_rmsnorm_silu_2d_bf16``)
+    - Exact 128-row horizontal striped im2col + BF16 NAX GEMM + bias/NCHW scatter
+      (``vae_im2col_strip_2d_bf16`` -> ``gemm_bf16_out_128x64`` -> ``vae_scatter_strip_bias_bf16``)
+      so ``M * K_aligned`` stays bounded below ``INT32_MAX`` at ``1024x1024``
+    - ResBlock residual additions (``vae_add_inplace_bf16``)
+    - Mid-block single-head self-attention (``vae_mid_attn_bf16``) + residual add
+    - Residual upsampling (``vae_upsample2x_2d_bf16`` + ``vae_dup_up2x_2d_bf16`` with ``add_to_dst=1``)
+    - Final RGBA8 clamp & pack (``vae_rgb8_pack_clamped_u8``, ``C=4``)
     """
     from smelt.preparation.programs import (
         BarrierKind,
@@ -537,30 +543,60 @@ def record_qwen21_vae_decode_program(
     lat_w = width // cfg.scale_factor_spatial
     dims = cfg.decoder_dims
 
-    # Scratch slot byte offsets (ping-pong NCHW feature maps + im2col buffer).
-    # Largest spatial feature map is at full resolution [1, dims[-1], H, W] BF16.
+    # Dynamically compute peak feature-map, striped im2col, and striped GEMM-out sizes
+    # across every stage of the decoder topology (handles arbitrary dim_mult lengths
+    # and post-upsample full-resolution stages such as up_blocks.3 -> up_blocks.4).
     max_feat_elems = max(
+        cfg.z_dim * lat_h * lat_w,
         dims[0] * lat_h * lat_w,
-        dims[1] * (lat_h * 2) * (lat_w * 2),
-        dims[2] * (lat_h * 4) * (lat_w * 4),
-        dims[3] * (lat_h * 8) * (lat_w * 8),
-        dims[-1] * height * width,
+        3 * dims[0] * lat_h * lat_w,  # mid_block.attentions.0.to_qkv
     )
+    max_im2col_elems = max(
+        align_up_elems(cfg.z_dim) * min(lat_h, VAE_IM2COL_STRIP_ROWS) * lat_w,
+        align_up_elems(cfg.z_dim * 9) * min(lat_h, VAE_IM2COL_STRIP_ROWS) * lat_w,
+        align_up_elems(dims[0] * 9) * min(lat_h, VAE_IM2COL_STRIP_ROWS) * lat_w,
+    )
+    max_gemm_out_elems = max(
+        dims[0] * min(lat_h, VAE_IM2COL_STRIP_ROWS) * lat_w,
+        (3 * dims[0]) * min(lat_h, VAE_IM2COL_STRIP_ROWS) * lat_w,
+    )
+
+    sim_h, sim_w = lat_h, lat_w
+    for i, (in_dim, out_dim) in enumerate(zip(dims[:-1], dims[1:])):
+        strip_h = min(sim_h, VAE_IM2COL_STRIP_ROWS)
+        max_feat_elems = max(max_feat_elems, in_dim * sim_h * sim_w, out_dim * sim_h * sim_w)
+        max_im2col_elems = max(
+            max_im2col_elems,
+            align_up_elems(in_dim * 9) * strip_h * sim_w,
+            align_up_elems(out_dim * 9) * strip_h * sim_w,
+        )
+        max_gemm_out_elems = max(max_gemm_out_elems, out_dim * strip_h * sim_w)
+        up_flag = i != len(cfg.dim_mult) - 1
+        if up_flag:
+            sim_h *= 2
+            sim_w *= 2
+            strip_up = min(sim_h, VAE_IM2COL_STRIP_ROWS)
+            max_feat_elems = max(max_feat_elems, out_dim * sim_h * sim_w)
+            max_im2col_elems = max(max_im2col_elems, align_up_elems(out_dim * 9) * strip_up * sim_w)
+            max_gemm_out_elems = max(max_gemm_out_elems, out_dim * strip_up * sim_w)
+
+    final_strip = min(sim_h, VAE_IM2COL_STRIP_ROWS)
+    max_feat_elems = max(max_feat_elems, dims[-1] * sim_h * sim_w, cfg.out_channels * sim_h * sim_w)
+    max_im2col_elems = max(max_im2col_elems, align_up_elems(dims[-1] * 9) * final_strip * sim_w)
+    max_gemm_out_elems = max(max_gemm_out_elems, cfg.out_channels * final_strip * sim_w)
+
     feat_bytes = ((max_feat_elems * 2 + 255) // 256) * 256
-    # Peak im2col row width occurs at convs with C_in=dims[2]*9 or dims[3]*9 at intermediate res.
-    im2col_elems = max(
-        align_up_elems(dims[0] * 9) * (lat_h * 2) * (lat_w * 2),
-        align_up_elems(dims[3] * 9) * (lat_h * 8) * (lat_w * 8),
-        align_up_elems(dims[-1] * 9) * height * width,
-    )
-    im2col_bytes = ((im2col_elems * 2 + 255) // 256) * 256
+    im2col_bytes = ((max_im2col_elems * 2 + 255) // 256) * 256
+    gemm_out_bytes = ((max_gemm_out_elems * 2 + 255) // 256) * 256
 
     slot_a = 0
     slot_b = feat_bytes
     slot_res = feat_bytes * 2
-    slot_skip = feat_bytes * 3
-    slot_im2col = feat_bytes * 4
-    total_scratch_bytes = slot_im2col + im2col_bytes
+    slot_work = feat_bytes * 3
+    slot_skip = feat_bytes * 4
+    slot_im2col = feat_bytes * 5
+    slot_gemm_out = slot_im2col + im2col_bytes
+    total_scratch_bytes = slot_gemm_out + gemm_out_bytes
 
     param_cursor = 0
 
@@ -572,6 +608,22 @@ def record_qwen21_vae_decode_program(
 
     def _div_ceil(a: int, b: int) -> int:
         return (a + b - 1) // b
+
+    def _emit_add_inplace(dst_slot: int, add_slot: int, elems: int, label: str) -> None:
+        p_add = _next_param(16)
+        recorder.dispatch(
+            "vae_add_inplace_bf16",
+            "vae_add_inplace_bf16",
+            grid=(_div_ceil(elems, 256), 1, 1),
+            tg=(256, 1, 1),
+            bindings=(
+                SymbolicArgBinding.buffer(0, scratch_alloc_id, dst_slot, label="dst_nchw"),
+                SymbolicArgBinding.buffer(1, scratch_alloc_id, add_slot, label="add_nchw"),
+                SymbolicArgBinding.buffer(2, params_alloc_id, p_add, label=f"{label}.add_p"),
+            ),
+            barrier_before=BarrierKind.DEVICE_FLUSH,
+            label=label,
+        )
 
     def _emit_conv(
         prefix: str,
@@ -585,42 +637,83 @@ def record_qwen21_vae_decode_program(
         w_cur: int,
         k_size: int,
     ) -> None:
-        m = h_cur * w_cur
         k_aligned = align_up_elems(c_in * k_size * k_size, BF16_ROW_ALIGN_ELEMS)
-        # 1. vae_im2col_2d_bf16
-        p_im2col = _next_param(64)
-        recorder.dispatch(
-            "vae_im2col_2d_bf16",
-            "vae_im2col_2d_bf16",
-            grid=(_div_ceil(k_aligned, 256), m, 1),
-            tg=(256, 1, 1),
-            bindings=(
-                SymbolicArgBinding.buffer(0, in_alloc, in_off, label="in_nchw"),
-                SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_im2col, label="out_col"),
-                SymbolicArgBinding.buffer(2, params_alloc_id, p_im2col, label=f"{prefix}.im2col_p"),
-            ),
-            barrier_before=BarrierKind.DEVICE_FLUSH,
-            label=f"{prefix}.im2col",
-        )
-        # 2. gemm_bf16_out_128x64: [M, K_aligned] @ [C_out, K_aligned]^T -> [M, C_out]
-        p_gemm = _next_param(64)
         w_off = weight_offsets[f"{prefix}.weight"]
-        recorder.dispatch(
-            "gemm_bf16_out_128x64",
-            "gemm_bf16_out_128x64",
-            grid=(_div_ceil(c_out, 64), _div_ceil(m, 128), 1),
-            tg=(128, 1, 1),
-            bindings=(
-                SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_im2col, label="A_col"),
-                SymbolicArgBinding.buffer(1, weights_alloc_id, w_off, label=f"{prefix}.weight"),
-                SymbolicArgBinding.buffer(2, out_alloc, out_off, label="C_out"),
-                SymbolicArgBinding.buffer(3, params_alloc_id, p_gemm, label=f"{prefix}.gemm_p"),
-            ),
-            barrier_before=BarrierKind.DEVICE_FLUSH,
-            label=f"{prefix}.gemm",
-        )
+        b_off = weight_offsets.get(f"{prefix}.bias")
+
+        for y0 in range(0, h_cur, VAE_IM2COL_STRIP_ROWS):
+            strip_h = min(VAE_IM2COL_STRIP_ROWS, h_cur - y0)
+            m = strip_h * w_cur
+            strip_suffix = f".s{y0}" if h_cur > VAE_IM2COL_STRIP_ROWS else ""
+
+            # 1. Horizontal strip im2col reading true neighbor rows from full NCHW input
+            p_im2col = _next_param(64)
+            recorder.dispatch(
+                "vae_im2col_strip_2d_bf16",
+                "vae_im2col_strip_2d_bf16",
+                grid=(_div_ceil(k_aligned, 256), m, 1),
+                tg=(256, 1, 1),
+                bindings=(
+                    SymbolicArgBinding.buffer(0, in_alloc, in_off, label="in_nchw"),
+                    SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_im2col, label="out_col"),
+                    SymbolicArgBinding.buffer(
+                        2, params_alloc_id, p_im2col, label=f"{prefix}{strip_suffix}.im2col_p"
+                    ),
+                ),
+                barrier_before=BarrierKind.DEVICE_FLUSH,
+                label=f"{prefix}{strip_suffix}.im2col",
+            )
+            # 2. BF16 NAX GEMM: [strip_m, K_aligned] @ [C_out, K_aligned]^T -> [strip_m, C_out]
+            p_gemm = _next_param(64)
+            recorder.dispatch(
+                "gemm_bf16_out_128x64",
+                "gemm_bf16_out_128x64",
+                grid=(_div_ceil(c_out, 64), _div_ceil(m, 128), 1),
+                tg=(128, 1, 1),
+                bindings=(
+                    SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_im2col, label="A_col"),
+                    SymbolicArgBinding.buffer(1, weights_alloc_id, w_off, label=f"{prefix}.weight"),
+                    SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_gemm_out, label="C_rowmajor"),
+                    SymbolicArgBinding.buffer(
+                        3, params_alloc_id, p_gemm, label=f"{prefix}{strip_suffix}.gemm_p"
+                    ),
+                ),
+                barrier_before=BarrierKind.DEVICE_FLUSH,
+                label=f"{prefix}{strip_suffix}.gemm",
+            )
+            # 3. Transpose [strip_m, C_out] -> NCHW rows [y0..y0+strip_h) with optional bias add
+            p_scat = _next_param(32)
+            scat_bindings = [
+                SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_gemm_out, label="C_rowmajor"),
+                SymbolicArgBinding.buffer(1, out_alloc, out_off, label="out_nchw"),
+            ]
+            if b_off is not None:
+                scat_bindings.append(
+                    SymbolicArgBinding.buffer(2, weights_alloc_id, b_off, label=f"{prefix}.bias")
+                )
+                scat_bindings.append(
+                    SymbolicArgBinding.buffer(
+                        3, params_alloc_id, p_scat, label=f"{prefix}{strip_suffix}.scatter_p"
+                    )
+                )
+            else:
+                scat_bindings.append(
+                    SymbolicArgBinding.buffer(
+                        2, params_alloc_id, p_scat, label=f"{prefix}{strip_suffix}.scatter_p"
+                    )
+                )
+            recorder.dispatch(
+                "vae_scatter_strip_bias_bf16",
+                "vae_scatter_strip_bias_bf16",
+                grid=(_div_ceil(c_out * m, 256), 1, 1),
+                tg=(256, 1, 1),
+                bindings=tuple(scat_bindings),
+                barrier_before=BarrierKind.DEVICE_FLUSH,
+                label=f"{prefix}{strip_suffix}.scatter_bias",
+            )
 
     def _emit_rmsnorm(prefix: str, in_off: int, out_off: int, channels: int, h_cur: int, w_cur: int) -> None:
+        _ = channels
         p_norm = _next_param(32)
         g_off = weight_offsets[f"{prefix}.gamma"]
         recorder.dispatch(
@@ -639,56 +732,78 @@ def record_qwen21_vae_decode_program(
         )
 
     def _emit_resblock(prefix: str, cur_slot: int, in_d: int, out_d: int, h_cur: int, w_cur: int) -> int:
-        alt_slot = slot_b if cur_slot == slot_a else slot_a
         if in_d != out_d:
+            shortcut_slot = slot_a if cur_slot == slot_res else slot_res
+            alt_slot = next(s for s in (slot_a, slot_b, slot_res) if s not in (cur_slot, shortcut_slot))
             _emit_conv(
                 f"{prefix}.conv_shortcut",
                 scratch_alloc_id,
                 cur_slot,
                 scratch_alloc_id,
-                slot_res,
+                shortcut_slot,
                 in_d,
                 out_d,
                 h_cur,
                 w_cur,
                 1,
             )
-            shortcut_slot = slot_res
         else:
             shortcut_slot = cur_slot
+            alt_slot = slot_b if cur_slot != slot_b else slot_a
         _emit_rmsnorm(f"{prefix}.norm1", cur_slot, alt_slot, in_d, h_cur, w_cur)
         _emit_conv(
             f"{prefix}.conv1",
             scratch_alloc_id,
             alt_slot,
             scratch_alloc_id,
-            alt_slot,
+            slot_work,
             in_d,
             out_d,
             h_cur,
             w_cur,
             3,
         )
-        _emit_rmsnorm(f"{prefix}.norm2", alt_slot, alt_slot, out_d, h_cur, w_cur)
+        _emit_rmsnorm(f"{prefix}.norm2", slot_work, alt_slot, out_d, h_cur, w_cur)
         _emit_conv(
             f"{prefix}.conv2",
             scratch_alloc_id,
             alt_slot,
             scratch_alloc_id,
-            shortcut_slot,
+            slot_work,
             out_d,
             out_d,
             h_cur,
             w_cur,
             3,
         )
+        _emit_add_inplace(shortcut_slot, slot_work, out_d * h_cur * w_cur, f"{prefix}.res_add")
         return shortcut_slot
 
-    # 1. post_quant_conv (from state latent -> slot_b) -> conv_in (slot_b -> slot_a)
+    # 0. Unpack & denormalize [lat_h * lat_w, z_dim] state latent -> NCHW [1, z_dim, lat_h, lat_w]
+    mean_off = weight_offsets["vae.latents_mean_f32"]
+    std_off = weight_offsets["vae.latents_std_f32"]
+    p_unscale = _next_param(32)
+    recorder.dispatch(
+        "vae_latent_unscale_pack_bf16",
+        "vae_latent_unscale_pack_bf16",
+        grid=(_div_ceil(cfg.z_dim * lat_h * lat_w, 256), 1, 1),
+        tg=(256, 1, 1),
+        bindings=(
+            SymbolicArgBinding.buffer(0, state_alloc_id, latent_byte_offset, label="state_latent_bf16"),
+            SymbolicArgBinding.buffer(1, weights_alloc_id, mean_off, label="vae.latents_mean_f32"),
+            SymbolicArgBinding.buffer(2, weights_alloc_id, std_off, label="vae.latents_std_f32"),
+            SymbolicArgBinding.buffer(3, scratch_alloc_id, slot_a, label="latent_nchw_bf16"),
+            SymbolicArgBinding.buffer(4, params_alloc_id, p_unscale, label="vae_unscale_p"),
+        ),
+        barrier_before=BarrierKind.NONE,
+        label="decoder.latent_unscale_pack",
+    )
+
+    # 1. post_quant_conv (slot_a -> slot_b) -> conv_in (slot_b -> slot_a)
     _emit_conv(
         "post_quant_conv",
-        state_alloc_id,
-        latent_byte_offset,
+        scratch_alloc_id,
+        slot_a,
         scratch_alloc_id,
         slot_b,
         cfg.z_dim,
@@ -710,7 +825,7 @@ def record_qwen21_vae_decode_program(
         3,
     )
 
-    # 2. mid_block (resnets.0 -> single-head dim=dims[0] attention -> resnets.1)
+    # 2. mid_block (resnets.0 -> single-head dim=dims[0] attention + residual -> resnets.1)
     h_cur, w_cur = lat_h, lat_w
     cur_slot = _emit_resblock("decoder.mid_block.resnets.0", slot_a, dims[0], dims[0], h_cur, w_cur)
     _emit_rmsnorm("decoder.mid_block.attentions.0.norm", cur_slot, slot_b, dims[0], h_cur, w_cur)
@@ -726,22 +841,41 @@ def record_qwen21_vae_decode_program(
         w_cur,
         1,
     )
-    # Single-head dim=dims[0] attention uses two BF16 NAX GEMMs (Q@K^T + P@V) + proj 1x1 conv
+    p_mid_attn = _next_param(32)
+    recorder.dispatch(
+        "vae_mid_attn_bf16",
+        "vae_mid_attn_bf16",
+        grid=(h_cur * w_cur, 1, 1),
+        tg=(256, 1, 1),
+        bindings=(
+            SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_res, label="mid_qkv_nchw"),
+            SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_b, label="mid_attn_out_nchw"),
+            SymbolicArgBinding.buffer(2, params_alloc_id, p_mid_attn, label="mid_attn_p"),
+        ),
+        barrier_before=BarrierKind.DEVICE_FLUSH,
+        label="decoder.mid_block.attentions.0.sdpa",
+    )
     _emit_conv(
         "decoder.mid_block.attentions.0.proj",
         scratch_alloc_id,
-        slot_res,
+        slot_b,
         scratch_alloc_id,
-        cur_slot,
+        slot_res,
         dims[0],
         dims[0],
         h_cur,
         w_cur,
         1,
     )
+    _emit_add_inplace(
+        cur_slot,
+        slot_res,
+        dims[0] * h_cur * w_cur,
+        "decoder.mid_block.attentions.0.res_add",
+    )
     cur_slot = _emit_resblock("decoder.mid_block.resnets.1", cur_slot, dims[0], dims[0], h_cur, w_cur)
 
-    # 3. 5 residual up_blocks with DupUp3D shortcuts
+    # 3. Residual up_blocks with DupUp3D shortcuts
     for i, (in_dim, out_dim) in enumerate(zip(dims[:-1], dims[1:])):
         up_flag = i != len(cfg.dim_mult) - 1
         if up_flag and cfg.is_residual:
@@ -780,7 +914,6 @@ def record_qwen21_vae_decode_program(
                 barrier_before=BarrierKind.DEVICE_FLUSH,
                 label=f"up_block.{i}.upsample2x",
             )
-            h_prev, w_prev = h_cur, w_cur
             h_cur *= 2
             w_cur *= 2
             _emit_conv(
@@ -810,7 +943,6 @@ def record_qwen21_vae_decode_program(
                     barrier_before=BarrierKind.DEVICE_FLUSH,
                     label=f"up_block.{i}.dup_up2x_add",
                 )
-                _ = (h_prev, w_prev)
 
     # 4. norm_out -> conv_out -> vae_rgb8_pack_clamped_u8 (C=4 RGBA8 into MEDIA_OUTPUT_BYTES)
     alt_slot = slot_b if cur_slot == slot_a else slot_a
@@ -845,6 +977,9 @@ def record_qwen21_vae_decode_program(
     return {
         "scratch_bytes": total_scratch_bytes,
         "param_bytes": param_cursor,
+        "feat_bytes": feat_bytes,
+        "im2col_bytes": im2col_bytes,
+        "gemm_out_bytes": gemm_out_bytes,
         "output_width": w_cur,
         "output_height": h_cur,
         "output_channels": cfg.out_channels,
@@ -858,6 +993,7 @@ __all__ = [
     "QWEN21_VAE_LATENTS_STD",
     "Qwen21VaeConfig",
     "Qwen21VaeDecoderPlan",
+    "VAE_IM2COL_STRIP_ROWS",
     "align_up_elems",
     "pack_conv2d_weight_for_im2col_bf16",
     "plan_qwen21_vae_decoder_weights",

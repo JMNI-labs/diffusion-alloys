@@ -4,16 +4,22 @@ Pure Python/NumPy + ``smelt`` ABI implementation (zero ``torch``, ``diffusers``,
 ``transformers``, or ``alloys`` imports):
 
 1. **``DIFFUSION_ENCODE``:** ``Qwen3-VL-8B`` 36L text encoder (pre-final-RMSNorm
-   hidden state!) -> ``txt_in`` -> ``diffusion_philox_init_bf16`` latent init ->
-   Step-0 prefix KV-cache prefill (``GRAIN_DIT_ATTN_MASK_HYBRID``).
+   hidden state!) -> ``txt_in`` (``text_norm`` -> ``in_layer`` -> ``SiLU`` ->
+   ``out_layer`` -> ``STATE_ROWS.txt_proj_bf16``) -> 32L DiT causal text prefix
+   KV-cache prefill (writing ``STATE_ROWS.prefix_kv_{k,v}_bf16``) ->
+   ``diffusion_philox_init_bf16`` + ``diffusion_bf16_to_f32`` initializing both
+   ``STATE_ROWS.latent_bf16`` and ``STATE_ROWS.latent_f32``.
 2. **``DIFFUSION_DENOISE``:** 32L Single-Stream Block-Causal DiT using
-   ``dit_adaln_rmsnorm_bf16`` (``LAYERNORM | NO_GAMMA | NO_SHIFT``), Tier-1
+   ``dit_adaln_rmsnorm_bf16`` (``LAYERNORM | NO_GAMMA | NO_SHIFT``) with distinct
+   ``scale1``/``gate1``/``scale2``/``gate2`` offsets, Tier-1
    ``fwht128_smooth_quant_int8_per_row_bf16`` + ``gemm_w8a8_int8_bf16_64x128``
    (or ``w8a8_two_rot`` / ``w8a8_g128`` / ``bf16``), automatic lossless BF16
    promotion on extreme activation-outlier sites (``rms_ratio > 100x``),
-   ``dit_qk_norm_rope_nd_bf16``, ``dit_flash_attn_nax_bf16_d128`` (prefix KV
-   cache), ``dit_gated_residual_add_bf16`` (``TANH``), ``swiglu_bf16``,
-   ``norm_out``, ``proj_out``, and ``diffusion_euler_cfg_step_fp32``.
+   ``dit_split_qkv_bf16``, ``dit_qk_norm_rope_nd_bf16``, ``dit_concat_kv_bf16``
+   (consuming ``STATE_ROWS.prefix_kv_{k,v}_bf16``),
+   ``dit_flash_attn_nax_bf16_d128``, ``dit_gated_residual_add_bf16``
+   (``TANH``), ``swiglu_bf16``, ``norm_out``, ``proj_out``, and
+   ``diffusion_euler_cfg_step_fp32``.
 3. **``DIFFUSION_DECODE``:** Full ``AutoencoderKLQwenImage21`` 64ch 16x spatial
    RGBA VAE decoder emitting ``MediaPixelFormat.RGBA8`` directly into
    ``MEDIA_OUTPUT_BYTES``.
@@ -21,7 +27,7 @@ Pure Python/NumPy + ``smelt`` ABI implementation (zero ``torch``, ``diffusers``,
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -46,6 +52,7 @@ from diffusion_alloys.components.state import (
     STATE_ROW_ALIGN_BYTES,
     DiffusionStateLayout,
     StateRegionSpec,
+    align_up,
     build_diffusion_state_layout,
 )
 from diffusion_alloys.components.vae_qwen21 import (
@@ -67,6 +74,7 @@ from diffusion_alloys.recipes.qwen_image_21 import (
     QWEN21_TURBO_SAMPLE_SIGMAS,
     QWEN21_VAE_OUT_CHANNELS,
     QWEN21_VAE_SCALE_FACTOR,
+    QwenImage21ExportPlan,
     build_qwen21_3d_pos_ids,
     build_qwen21_inv_freq,
     plan_qwen_image_21_dit_weights,
@@ -89,13 +97,11 @@ DEFAULT_QWEN21_BUCKETS: tuple[tuple[int, int], ...] = (
     (512, 512),
 )
 
+WEIGHT_ALIGN_BYTES: int = 256
+
 
 def _div_ceil(a: int, b: int) -> int:
     return (a + b - 1) // b
-
-
-def _align_up(n: int, align: int) -> int:
-    return ((n + align - 1) // align) * align
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,8 +144,8 @@ def build_qwen21_state_layout(
         StateRegionSpec("latent_f32", lat_elems * 4, "fp32", "FP32 flow-matching latent accumulator"),
         StateRegionSpec("latent_bf16", lat_elems * 2, "bf16", "BF16 latent mirror for DiT img_in"),
         StateRegionSpec("txt_proj_bf16", txt_proj_bytes, "bf16", "Qwen3-VL pre-norm -> txt_in embeddings"),
-        StateRegionSpec("prefix_kv_k_bf16", prefix_kv_bytes, "bf16", "Cached Step-0 causal prefix K"),
-        StateRegionSpec("prefix_kv_v_bf16", prefix_kv_bytes, "bf16", "Cached Step-0 causal prefix V"),
+        StateRegionSpec("prefix_kv_k_bf16", prefix_kv_bytes, "bf16", "Cached causal prefix K"),
+        StateRegionSpec("prefix_kv_v_bf16", prefix_kv_bytes, "bf16", "Cached causal prefix V"),
         StateRegionSpec("mod_tables_bf16", mod_table_bytes, "bf16", "Shared AdaLN modulation vectors"),
         StateRegionSpec("step_meta", 256, "u32", "Active prompt_len, seed, bucket & step metadata"),
     )
@@ -148,6 +154,111 @@ def build_qwen21_state_layout(
         max_active=max_active,
         alignment=STATE_ROW_ALIGN_BYTES,
     )
+
+
+def build_qwen21_text_weight_layout(cfg: Qwen21ModelConfig) -> tuple[dict[str, int], int]:
+    """Assign deterministic 256 B-aligned byte offsets inside ``weights.text_encoder``."""
+    offsets: dict[str, int] = {}
+    cursor = 0
+
+    def _alloc(name: str, nbytes: int) -> None:
+        nonlocal cursor
+        offsets[name] = cursor
+        cursor += align_up(max(nbytes, WEIGHT_ALIGN_BYTES), WEIGHT_ALIGN_BYTES)
+
+    h = cfg.text_hidden_size
+    ffn = cfg.text_ffn_size
+    q_dim = cfg.text_num_q_heads * cfg.text_head_dim
+    kv_dim = cfg.text_num_kv_heads * cfg.text_head_dim
+
+    _alloc("embed_tokens.weight", cfg.vocab_size * h * 2)
+    _alloc("rope_inv_freq_f32", (cfg.text_head_dim // 2) * 4)
+
+    for layer in range(cfg.text_num_layers):
+        p = f"l{layer}"
+        _alloc(f"{p}.input_layernorm", h * 4)
+        _alloc(f"{p}.qkv", (q_dim + 2 * kv_dim) * h * 2)
+        _alloc(f"{p}.q_norm", cfg.text_head_dim * 4)
+        _alloc(f"{p}.k_norm", cfg.text_head_dim * 4)
+        _alloc(f"{p}.o_proj", h * q_dim * 2)
+        _alloc(f"{p}.post_attention_layernorm", h * 4)
+        _alloc(f"{p}.gate_up", 2 * ffn * h * 2)
+        _alloc(f"{p}.down_proj", h * ffn * 2)
+
+    return offsets, align_up(max(cursor, 16_384), 16_384)
+
+
+def build_qwen21_dit_weight_layout(
+    cfg: Qwen21ModelConfig,
+    dit_plan: QwenImage21ExportPlan,
+    *,
+    bucket_pairs: Sequence[tuple[int, int]],
+    num_steps: int,
+) -> tuple[dict[str, int], int]:
+    """Assign deterministic 256 B-aligned byte offsets inside ``weights.dit``."""
+    offsets: dict[str, int] = {}
+    cursor = 0
+
+    def _alloc(name: str, nbytes: int) -> None:
+        nonlocal cursor
+        offsets[name] = cursor
+        cursor += align_up(max(nbytes, WEIGHT_ALIGN_BYTES), WEIGHT_ALIGN_BYTES)
+
+    h = cfg.dit_hidden_size
+    ffn = cfg.dit_ffn_size
+    site_precision: dict[str, str] = {}
+    for t in dit_plan.tensors:
+        site_id = _export_name_to_site_id(t.export_name)
+        site_precision[site_id] = t.precision
+
+    # 1. Global sensitive BF16 weights
+    _alloc("img_in.weight", h * cfg.latent_channels * 2)
+    _alloc("txt_in.text_norm.weight", cfg.text_hidden_size * 4)
+    _alloc("txt_in.in_layer.weight", h * cfg.text_hidden_size * 2)
+    _alloc("txt_in.out_layer.weight", h * h * 2)
+    _alloc("time_text_embed.timestep_embedder.linear_1.weight", h * 256 * 2)
+    _alloc("time_text_embed.timestep_embedder.linear_2.weight", h * h * 2)
+    _alloc("modulation.1.weight", 4 * h * h * 2)
+    _alloc("norm_out.linear.weight", h * h * 2)
+    _alloc("proj_out.weight", cfg.latent_channels * h * 2)
+
+    # 2. Static tables & constant AdaLN helper vectors (distinct non-zero offsets)
+    _alloc("inv_freq_f32", (cfg.dit_head_dim // 2) * 4)
+    _alloc("turbo_sigmas_f32", (num_steps + 1) * 4)
+    _alloc("txt_pos_ids_i32", cfg.max_text_tokens * 3 * 4)
+    for w, hh in bucket_pairs:
+        s_img = (w // cfg.vae_scale_factor) * (hh // cfg.vae_scale_factor)
+        _alloc(f"pos_ids_{w}x{hh}_i32", s_img * 3 * 4)
+    _alloc("prefix_mod_t0_bf16", 4 * h * 2)
+    _alloc("norm_out_scales_bf16", num_steps * h * 2)
+    _alloc("zero_shift_bf16", h * 2)
+    _alloc("ones_gamma_bf16", h * 2)
+
+    # 3. Per-block Q/K RMSNorm + 4 linear projection sites (exact arm format)
+    for b in range(cfg.dit_num_layers):
+        _alloc(f"b{b}.norm_q", cfg.dit_head_dim * 4)
+        _alloc(f"b{b}.norm_k", cfg.dit_head_dim * 4)
+        for site_suffix, n_out, k_in in (
+            ("qkv", 3 * h, h),
+            ("out", h, h),
+            ("gate_up", 2 * ffn, h),
+            ("down", h, ffn),
+        ):
+            site_id = f"b{b}.{site_suffix}"
+            prec = site_precision.get(site_id, dit_plan.arm)
+            if prec == "bf16":
+                _alloc(f"{site_id}.bf16", n_out * k_in * 2)
+            elif prec in ("w8a8_rot", "w8a8_two_rot"):
+                _alloc(f"{site_id}.i8", n_out * k_in)
+                _alloc(f"{site_id}.row_scale", n_out * 4)
+                _alloc(f"{site_id}.inv_smooth", k_in * 4)
+            elif prec == "w8a8_g128":
+                _alloc(f"{site_id}.i8", n_out * k_in)
+                _alloc(f"{site_id}.g128_scale", n_out * (k_in // 128) * 2)
+            else:
+                raise ValueError(f"Unsupported planned precision {prec!r} for {site_id}")
+
+    return offsets, align_up(max(cursor, 16_384), 16_384)
 
 
 def _quant_prep_and_gemm_kernels(arm_name: str) -> tuple[str | None, str]:
@@ -166,21 +277,123 @@ def _quant_prep_and_gemm_kernels(arm_name: str) -> tuple[str | None, str]:
     )
 
 
+def _emit_dit_linear(
+    recorder: Any,
+    *,
+    site_id: str,
+    arm_name: str,
+    promoted: frozenset[str],
+    act_prep_kernel: str | None,
+    trunk_gemm_kernel: str,
+    dit_weights_alloc_id: int,
+    dit_weight_offsets: Mapping[str, int],
+    scratch_alloc_id: int,
+    params_alloc_id: int,
+    in_slot: int,
+    out_slot: int,
+    slot_xq: int,
+    slot_ascale: int,
+    m_tokens: int,
+    n_out: int,
+    next_param: Any,
+    label_prefix: str,
+) -> None:
+    from smelt.preparation.programs import BarrierKind, SymbolicArgBinding
+
+    if arm_name == "bf16" or site_id in promoted:
+        recorder.dispatch(
+            "gemm_bf16_out_128x64",
+            "gemm_bf16_out_128x64",
+            grid=(_div_ceil(n_out, 64), _div_ceil(m_tokens, 128), 1),
+            tg=(128, 1, 1),
+            bindings=(
+                SymbolicArgBinding.buffer(0, scratch_alloc_id, in_slot, label="A_bf16"),
+                SymbolicArgBinding.buffer(
+                    1, dit_weights_alloc_id, dit_weight_offsets[f"{site_id}.bf16"], label=f"{site_id}.bf16"
+                ),
+                SymbolicArgBinding.buffer(2, scratch_alloc_id, out_slot, label="C_bf16"),
+                SymbolicArgBinding.buffer(3, params_alloc_id, next_param(64), label=f"{site_id}.gemm_p"),
+            ),
+            barrier_before=BarrierKind.DEVICE_FLUSH,
+            label=f"{label_prefix}.{site_id}.bf16",
+        )
+        return
+
+    assert act_prep_kernel is not None
+    prep_args = [
+        SymbolicArgBinding.buffer(0, scratch_alloc_id, in_slot, label="X_bf16"),
+        SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_xq, label="X_i8"),
+        SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_ascale, label="X_scale"),
+    ]
+    if arm_name in ("w8a8_rot", "w8a8_two_rot"):
+        prep_args.append(
+            SymbolicArgBinding.buffer(
+                3,
+                dit_weights_alloc_id,
+                dit_weight_offsets[f"{site_id}.inv_smooth"],
+                label=f"{site_id}.inv_smooth",
+            )
+        )
+        prep_args.append(
+            SymbolicArgBinding.buffer(4, params_alloc_id, next_param(32), label=f"{site_id}.prep_p")
+        )
+        w_scale_key = f"{site_id}.row_scale"
+    else:
+        prep_args.append(
+            SymbolicArgBinding.buffer(3, params_alloc_id, next_param(32), label=f"{site_id}.prep_p")
+        )
+        w_scale_key = f"{site_id}.g128_scale"
+
+    recorder.dispatch(
+        act_prep_kernel,
+        act_prep_kernel,
+        grid=(m_tokens, 1, 1),
+        tg=(256, 1, 1),
+        bindings=tuple(prep_args),
+        barrier_before=BarrierKind.DEVICE_FLUSH,
+        label=f"{label_prefix}.{site_id}.act_prep",
+    )
+    recorder.dispatch(
+        trunk_gemm_kernel,
+        trunk_gemm_kernel,
+        grid=(_div_ceil(n_out, 128), _div_ceil(m_tokens, 64), 1),
+        tg=(128, 1, 1),
+        bindings=(
+            SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_xq, label="A_i8"),
+            SymbolicArgBinding.buffer(
+                1, dit_weights_alloc_id, dit_weight_offsets[f"{site_id}.i8"], label=f"{site_id}.w_i8"
+            ),
+            SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_ascale, label="a_scale"),
+            SymbolicArgBinding.buffer(
+                3, dit_weights_alloc_id, dit_weight_offsets[w_scale_key], label=w_scale_key
+            ),
+            SymbolicArgBinding.buffer(4, scratch_alloc_id, out_slot, label="C_bf16"),
+            SymbolicArgBinding.buffer(5, params_alloc_id, next_param(64), label=f"{site_id}.gemm_p"),
+        ),
+        barrier_before=BarrierKind.DEVICE_FLUSH,
+        label=f"{label_prefix}.{site_id}.{arm_name}",
+    )
+
+
 def record_qwen21_encode_program(
     recorder: Any,
     *,
     cfg: Qwen21ModelConfig,
+    arm_name: str,
     width: int,
     height: int,
     state_layout: DiffusionStateLayout,
     state_alloc_id: int,
     scalars_alloc_id: int,
     text_weights_alloc_id: int,
+    text_weight_offsets: Mapping[str, int],
     dit_weights_alloc_id: int,
+    dit_weight_offsets: Mapping[str, int],
     params_alloc_id: int,
     scratch_alloc_id: int,
+    outlier_promoted_sites: Sequence[str] = (),
 ) -> dict[str, int]:
-    """Record ``DIFFUSION_ENCODE``: Qwen3-VL-8B (pre-final-RMSNorm) + ``txt_in`` + Philox init."""
+    """Record ``DIFFUSION_ENCODE``: Qwen3-VL-8B + ``txt_in`` + 32L causal prefix KV prefill + Philox init."""
     from smelt.preparation.diffusion import (
         bind_diffusion_bucket_index,
         bind_diffusion_dims,
@@ -197,8 +410,12 @@ def record_qwen21_encode_program(
     lat_w = width // cfg.vae_scale_factor
     s_img = lat_h * lat_w
     s_txt = cfg.max_text_tokens
-    h = cfg.text_hidden_size
-    ffn = cfg.text_ffn_size
+    th = cfg.text_hidden_size
+    tffn = cfg.text_ffn_size
+    tq_dim = cfg.text_num_q_heads * cfg.text_head_dim
+    tkv_dim = cfg.text_num_kv_heads * cfg.text_head_dim
+    dh = cfg.dit_hidden_size
+    dffn = cfg.dit_ffn_size
 
     # Bind Contract-v4 DIFFUSION_ENCODE scalar & prompt inputs
     bind_diffusion_seed(recorder, scalars_alloc_id, byte_offset=0)
@@ -217,35 +434,48 @@ def record_qwen21_encode_program(
         indexing=InputIndexingKind.PACKED_TOKEN,
     )
 
-    # Scratch offsets for text encoder prefill
-    hid_bytes = _align_up(s_txt * h * 2, 256)
-    qkv_bytes = _align_up(s_txt * (h + 2 * cfg.text_num_kv_heads * cfg.text_head_dim) * 2, 256)
-    gate_up_bytes = _align_up(s_txt * 2 * ffn * 2, 256)
-    swiglu_bytes = _align_up(s_txt * ffn * 2, 256)
+    # Distinct, non-aliasing scratch slots sized for max(text_encoder, DiT prefix)
+    hid_bytes = align_up(s_txt * max(th, dh) * 2, 256)
+    qkv_bytes = align_up(s_txt * max(tq_dim + 2 * tkv_dim, 3 * dh) * 2, 256)
+    q_bytes = align_up(s_txt * max(tq_dim, dh) * 2, 256)
+    kv_bytes = align_up(s_txt * max(tkv_dim, dh) * 2, 256)
+    gate_up_bytes = align_up(s_txt * 2 * max(tffn, dffn) * 2, 256)
+    swiglu_bytes = align_up(s_txt * max(tffn, dffn) * 2, 256)
+    xq_bytes = align_up(s_txt * max(dh, dffn), 256)
+    ascale_bytes = align_up(s_txt * max(1, max(dh, dffn) // 128) * 4, 256)
+
     slot_hid = 0
-    slot_norm = hid_bytes
+    slot_norm = slot_hid + hid_bytes
     slot_qkv = slot_norm + hid_bytes
-    slot_attn = slot_qkv + qkv_bytes
-    slot_gu = slot_attn + hid_bytes
+    slot_q = slot_qkv + qkv_bytes
+    slot_k = slot_q + q_bytes
+    slot_v = slot_k + kv_bytes
+    slot_attn = slot_v + kv_bytes
+    slot_branch = slot_attn + hid_bytes
+    slot_gu = slot_branch + hid_bytes
     slot_sw = slot_gu + gate_up_bytes
-    scratch_bytes = slot_sw + swiglu_bytes
+    slot_xq = slot_sw + swiglu_bytes
+    slot_ascale = slot_xq + xq_bytes
+    scratch_bytes = slot_ascale + ascale_bytes
 
     param_cursor = 0
 
     def _p(sz: int = 64) -> int:
         nonlocal param_cursor
         off = param_cursor
-        param_cursor += _align_up(sz, 64)
+        param_cursor += align_up(sz, 64)
         return off
 
-    # 1. Embed lookup (gather_rows_bf16)
+    # 1. Text embedding lookup (gather_rows_bf16)
     recorder.dispatch(
         "gather_rows_bf16",
         "gather_rows_bf16",
-        grid=(_div_ceil(s_txt * h, 256), 1, 1),
+        grid=(_div_ceil(s_txt * th, 256), 1, 1),
         tg=(256, 1, 1),
         bindings=(
-            SymbolicArgBinding.buffer(0, text_weights_alloc_id, 0, label="text_embed_tokens"),
+            SymbolicArgBinding.buffer(
+                0, text_weights_alloc_id, text_weight_offsets["embed_tokens.weight"], label="text_embed_tokens"
+            ),
             SymbolicArgBinding.buffer(1, scalars_alloc_id, 128, label="prompt_tokens"),
             SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_hid, label="text_hidden"),
             SymbolicArgBinding.buffer(3, params_alloc_id, _p(32), label="gather_p"),
@@ -255,7 +485,9 @@ def record_qwen21_encode_program(
     )
 
     # 2. 36L Qwen3-VL-8B transformer trunk (extracting PRE-final-RMSNorm hidden state!)
+    text_inv_freq_off = text_weight_offsets["rope_inv_freq_f32"]
     for layer in range(cfg.text_num_layers):
+        lp = f"l{layer}"
         recorder.dispatch(
             "rmsnorm_bf16",
             "rmsnorm_bf16",
@@ -263,26 +495,68 @@ def record_qwen21_encode_program(
             tg=(256, 1, 1),
             bindings=(
                 SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_hid, label="h_in"),
-                SymbolicArgBinding.buffer(1, text_weights_alloc_id, 0, label=f"text.l{layer}.norm1"),
+                SymbolicArgBinding.buffer(
+                    1, text_weights_alloc_id, text_weight_offsets[f"{lp}.input_layernorm"], label=f"text.{lp}.norm1"
+                ),
                 SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_norm, label="h_norm"),
                 SymbolicArgBinding.buffer(3, params_alloc_id, _p(32), label="rms_p"),
             ),
             barrier_before=BarrierKind.DEVICE_FLUSH,
-            label=f"text_encoder.l{layer}.input_layernorm",
+            label=f"text_encoder.{lp}.input_layernorm",
         )
         recorder.dispatch(
             "gemm_bf16_out_128x64",
             "gemm_bf16_out_128x64",
-            grid=(_div_ceil(h + 2 * cfg.text_num_kv_heads * cfg.text_head_dim, 64), _div_ceil(s_txt, 128), 1),
+            grid=(_div_ceil(tq_dim + 2 * tkv_dim, 64), _div_ceil(s_txt, 128), 1),
             tg=(128, 1, 1),
             bindings=(
                 SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_norm, label="A"),
-                SymbolicArgBinding.buffer(1, text_weights_alloc_id, 0, label=f"text.l{layer}.qkv"),
+                SymbolicArgBinding.buffer(
+                    1, text_weights_alloc_id, text_weight_offsets[f"{lp}.qkv"], label=f"text.{lp}.qkv"
+                ),
                 SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_qkv, label="QKV"),
                 SymbolicArgBinding.buffer(3, params_alloc_id, _p(64), label="qkv_p"),
             ),
             barrier_before=BarrierKind.DEVICE_FLUSH,
-            label=f"text_encoder.l{layer}.qkv",
+            label=f"text_encoder.{lp}.qkv",
+        )
+        recorder.dispatch(
+            "dit_split_qkv_bf16",
+            "dit_split_qkv_bf16",
+            grid=(_div_ceil(s_txt * (tq_dim + 2 * tkv_dim), 256), 1, 1),
+            tg=(256, 1, 1),
+            bindings=(
+                SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_qkv, label="QKV"),
+                SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_q, label="Q"),
+                SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_k, label="K"),
+                SymbolicArgBinding.buffer(3, scratch_alloc_id, slot_v, label="V"),
+                SymbolicArgBinding.buffer(4, params_alloc_id, _p(32), label="split_qkv_p"),
+            ),
+            barrier_before=BarrierKind.DEVICE_FLUSH,
+            label=f"text_encoder.{lp}.split_qkv",
+        )
+        recorder.dispatch(
+            "dit_qk_norm_rope_nd_bf16",
+            "dit_qk_norm_rope_nd_bf16",
+            grid=(_div_ceil(cfg.text_num_q_heads + cfg.text_num_kv_heads, 4), s_txt, 1),
+            tg=(128, 1, 1),
+            bindings=(
+                SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_q, label="Q"),
+                SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_k, label="K"),
+                SymbolicArgBinding.buffer(
+                    2, text_weights_alloc_id, text_weight_offsets[f"{lp}.q_norm"], label=f"text.{lp}.q_norm"
+                ),
+                SymbolicArgBinding.buffer(
+                    3, text_weights_alloc_id, text_weight_offsets[f"{lp}.k_norm"], label=f"text.{lp}.k_norm"
+                ),
+                SymbolicArgBinding.buffer(
+                    4, dit_weights_alloc_id, dit_weight_offsets["txt_pos_ids_i32"], label="txt_pos_ids"
+                ),
+                SymbolicArgBinding.buffer(5, text_weights_alloc_id, text_inv_freq_off, label="text_inv_freq"),
+                SymbolicArgBinding.buffer(6, params_alloc_id, _p(48), label="text_rope_p"),
+            ),
+            barrier_before=BarrierKind.DEVICE_FLUSH,
+            label=f"text_encoder.{lp}.qk_norm_rope",
         )
         recorder.dispatch(
             "dit_flash_attn_nax_bf16_d128",
@@ -290,28 +564,43 @@ def record_qwen21_encode_program(
             grid=(_div_ceil(s_txt, 64), cfg.text_num_q_heads, 1),
             tg=(128, 1, 1),
             bindings=(
-                SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_qkv, label="Q"),
-                SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_qkv, label="K"),
-                SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_qkv, label="V"),
+                SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_q, label="Q"),
+                SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_k, label="K"),
+                SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_v, label="V"),
                 SymbolicArgBinding.buffer(3, scratch_alloc_id, slot_attn, label="O"),
                 SymbolicArgBinding.buffer(4, params_alloc_id, _p(64), label="causal_attn_p"),
             ),
             barrier_before=BarrierKind.DEVICE_FLUSH,
-            label=f"text_encoder.l{layer}.causal_attn",
+            label=f"text_encoder.{lp}.causal_attn",
         )
         recorder.dispatch(
             "gemm_bf16_out_128x64",
             "gemm_bf16_out_128x64",
-            grid=(_div_ceil(h, 64), _div_ceil(s_txt, 128), 1),
+            grid=(_div_ceil(th, 64), _div_ceil(s_txt, 128), 1),
             tg=(128, 1, 1),
             bindings=(
                 SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_attn, label="O"),
-                SymbolicArgBinding.buffer(1, text_weights_alloc_id, 0, label=f"text.l{layer}.o_proj"),
-                SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_hid, label="h_res"),
+                SymbolicArgBinding.buffer(
+                    1, text_weights_alloc_id, text_weight_offsets[f"{lp}.o_proj"], label=f"text.{lp}.o_proj"
+                ),
+                SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_branch, label="o_out"),
                 SymbolicArgBinding.buffer(3, params_alloc_id, _p(64), label="o_p"),
             ),
             barrier_before=BarrierKind.DEVICE_FLUSH,
-            label=f"text_encoder.l{layer}.o_proj",
+            label=f"text_encoder.{lp}.o_proj",
+        )
+        recorder.dispatch(
+            "vae_add_inplace_bf16",
+            "vae_add_inplace_bf16",
+            grid=(_div_ceil(s_txt * th, 256), 1, 1),
+            tg=(256, 1, 1),
+            bindings=(
+                SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_hid, label="h_res"),
+                SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_branch, label="o_out"),
+                SymbolicArgBinding.buffer(2, params_alloc_id, _p(16), label="res_attn_p"),
+            ),
+            barrier_before=BarrierKind.DEVICE_FLUSH,
+            label=f"text_encoder.{lp}.res_attn",
         )
         recorder.dispatch(
             "rmsnorm_bf16",
@@ -320,31 +609,38 @@ def record_qwen21_encode_program(
             tg=(256, 1, 1),
             bindings=(
                 SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_hid, label="h_in"),
-                SymbolicArgBinding.buffer(1, text_weights_alloc_id, 0, label=f"text.l{layer}.norm2"),
+                SymbolicArgBinding.buffer(
+                    1,
+                    text_weights_alloc_id,
+                    text_weight_offsets[f"{lp}.post_attention_layernorm"],
+                    label=f"text.{lp}.norm2",
+                ),
                 SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_norm, label="h_norm"),
                 SymbolicArgBinding.buffer(3, params_alloc_id, _p(32), label="rms2_p"),
             ),
             barrier_before=BarrierKind.DEVICE_FLUSH,
-            label=f"text_encoder.l{layer}.post_attn_layernorm",
+            label=f"text_encoder.{lp}.post_attn_layernorm",
         )
         recorder.dispatch(
             "gemm_bf16_out_128x64",
             "gemm_bf16_out_128x64",
-            grid=(_div_ceil(2 * ffn, 64), _div_ceil(s_txt, 128), 1),
+            grid=(_div_ceil(2 * tffn, 64), _div_ceil(s_txt, 128), 1),
             tg=(128, 1, 1),
             bindings=(
                 SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_norm, label="A"),
-                SymbolicArgBinding.buffer(1, text_weights_alloc_id, 0, label=f"text.l{layer}.gate_up"),
+                SymbolicArgBinding.buffer(
+                    1, text_weights_alloc_id, text_weight_offsets[f"{lp}.gate_up"], label=f"text.{lp}.gate_up"
+                ),
                 SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_gu, label="GU"),
                 SymbolicArgBinding.buffer(3, params_alloc_id, _p(64), label="gu_p"),
             ),
             barrier_before=BarrierKind.DEVICE_FLUSH,
-            label=f"text_encoder.l{layer}.gate_up",
+            label=f"text_encoder.{lp}.gate_up",
         )
         recorder.dispatch(
             "swiglu_bf16",
             "swiglu_bf16",
-            grid=(_div_ceil(s_txt * ffn, 256), 1, 1),
+            grid=(_div_ceil(s_txt * tffn, 256), 1, 1),
             tg=(256, 1, 1),
             bindings=(
                 SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_gu, label="GU"),
@@ -352,21 +648,36 @@ def record_qwen21_encode_program(
                 SymbolicArgBinding.buffer(2, params_alloc_id, _p(32), label="sw_p"),
             ),
             barrier_before=BarrierKind.DEVICE_FLUSH,
-            label=f"text_encoder.l{layer}.swiglu",
+            label=f"text_encoder.{lp}.swiglu",
         )
         recorder.dispatch(
             "gemm_bf16_out_128x64",
             "gemm_bf16_out_128x64",
-            grid=(_div_ceil(h, 64), _div_ceil(s_txt, 128), 1),
+            grid=(_div_ceil(th, 64), _div_ceil(s_txt, 128), 1),
             tg=(128, 1, 1),
             bindings=(
                 SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_sw, label="SW"),
-                SymbolicArgBinding.buffer(1, text_weights_alloc_id, 0, label=f"text.l{layer}.down"),
-                SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_hid, label="h_out"),
+                SymbolicArgBinding.buffer(
+                    1, text_weights_alloc_id, text_weight_offsets[f"{lp}.down_proj"], label=f"text.{lp}.down"
+                ),
+                SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_branch, label="dn_out"),
                 SymbolicArgBinding.buffer(3, params_alloc_id, _p(64), label="dn_p"),
             ),
             barrier_before=BarrierKind.DEVICE_FLUSH,
-            label=f"text_encoder.l{layer}.down_proj",
+            label=f"text_encoder.{lp}.down_proj",
+        )
+        recorder.dispatch(
+            "vae_add_inplace_bf16",
+            "vae_add_inplace_bf16",
+            grid=(_div_ceil(s_txt * th, 256), 1, 1),
+            tg=(256, 1, 1),
+            bindings=(
+                SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_hid, label="h_res"),
+                SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_branch, label="dn_out"),
+                SymbolicArgBinding.buffer(2, params_alloc_id, _p(16), label="res_mlp_p"),
+            ),
+            barrier_before=BarrierKind.DEVICE_FLUSH,
+            label=f"text_encoder.{lp}.res_mlp",
         )
 
     # 3. Project pre-final-RMSNorm text hidden states through DiT txt_in -> STATE_ROWS.txt_proj_bf16
@@ -378,7 +689,12 @@ def record_qwen21_encode_program(
         tg=(256, 1, 1),
         bindings=(
             SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_hid, label="pre_norm_text"),
-            SymbolicArgBinding.buffer(1, dit_weights_alloc_id, 0, label="txt_in.text_norm_w_plus_1"),
+            SymbolicArgBinding.buffer(
+                1,
+                dit_weights_alloc_id,
+                dit_weight_offsets["txt_in.text_norm.weight"],
+                label="txt_in.text_norm_w_plus_1",
+            ),
             SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_norm, label="txt_normed"),
             SymbolicArgBinding.buffer(3, params_alloc_id, _p(32), label="txt_norm_p"),
         ),
@@ -388,19 +704,285 @@ def record_qwen21_encode_program(
     recorder.dispatch(
         "gemm_bf16_out_128x64",
         "gemm_bf16_out_128x64",
-        grid=(_div_ceil(cfg.dit_hidden_size, 64), _div_ceil(s_txt, 128), 1),
+        grid=(_div_ceil(dh, 64), _div_ceil(s_txt, 128), 1),
         tg=(128, 1, 1),
         bindings=(
             SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_norm, label="txt_normed"),
-            SymbolicArgBinding.buffer(1, dit_weights_alloc_id, 0, label="txt_in.out_layer"),
-            SymbolicArgBinding.buffer(2, state_alloc_id, txt_proj_off, label="state.txt_proj_bf16"),
-            SymbolicArgBinding.buffer(3, params_alloc_id, _p(64), label="txt_proj_p"),
+            SymbolicArgBinding.buffer(
+                1, dit_weights_alloc_id, dit_weight_offsets["txt_in.in_layer.weight"], label="txt_in.in_layer"
+            ),
+            SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_branch, label="txt_in_mid"),
+            SymbolicArgBinding.buffer(3, params_alloc_id, _p(64), label="txt_in_layer_p"),
         ),
         barrier_before=BarrierKind.DEVICE_FLUSH,
-        label="dit.txt_in.proj",
+        label="dit.txt_in.in_layer",
+    )
+    recorder.dispatch(
+        "dit_silu_bf16",
+        "dit_silu_bf16",
+        grid=(_div_ceil(s_txt * dh, 256), 1, 1),
+        tg=(256, 1, 1),
+        bindings=(
+            SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_branch, label="txt_in_mid"),
+            SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_norm, label="txt_in_silu"),
+            SymbolicArgBinding.buffer(2, params_alloc_id, _p(16), label="txt_in_silu_p"),
+        ),
+        barrier_before=BarrierKind.DEVICE_FLUSH,
+        label="dit.txt_in.silu",
+    )
+    recorder.dispatch(
+        "gemm_bf16_out_128x64",
+        "gemm_bf16_out_128x64",
+        grid=(_div_ceil(dh, 64), _div_ceil(s_txt, 128), 1),
+        tg=(128, 1, 1),
+        bindings=(
+            SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_norm, label="txt_in_silu"),
+            SymbolicArgBinding.buffer(
+                1, dit_weights_alloc_id, dit_weight_offsets["txt_in.out_layer.weight"], label="txt_in.out_layer"
+            ),
+            SymbolicArgBinding.buffer(2, state_alloc_id, txt_proj_off, label="state.txt_proj_bf16"),
+            SymbolicArgBinding.buffer(3, params_alloc_id, _p(64), label="txt_out_layer_p"),
+        ),
+        barrier_before=BarrierKind.DEVICE_FLUSH,
+        label="dit.txt_in.out_layer",
     )
 
-    # 4. Stateless Philox-4x32-10 initial latent draw seeded from DIFFUSION_SEED
+    # 4. 32L DiT causal text prefix KV prefill (reads state.txt_proj_bf16 -> writes prefix_kv_{k,v}_bf16)
+    prefix_k_base = state_layout.region_by_name("prefix_kv_k_bf16").offset_bytes
+    prefix_v_base = state_layout.region_by_name("prefix_kv_v_bf16").offset_bytes
+    layer_kv_bytes = s_txt * dh * 2
+    act_prep_kernel, trunk_gemm_kernel = _quant_prep_and_gemm_kernels(arm_name)
+    promoted = frozenset(outlier_promoted_sites)
+
+    t0_mod_base = dit_weight_offsets["prefix_mod_t0_bf16"]
+    t0_scale1_off = t0_mod_base + 0 * dh * 2
+    t0_gate1_off = t0_mod_base + 1 * dh * 2
+    t0_scale2_off = t0_mod_base + 2 * dh * 2
+    t0_gate2_off = t0_mod_base + 3 * dh * 2
+    zero_shift_off = dit_weight_offsets["zero_shift_bf16"]
+    ones_gamma_off = dit_weight_offsets["ones_gamma_bf16"]
+    txt_pos_off = dit_weight_offsets["txt_pos_ids_i32"]
+    inv_freq_off = dit_weight_offsets["inv_freq_f32"]
+
+    recorder.buffer_copy(
+        SymbolicArgBinding.buffer(0, state_alloc_id, txt_proj_off, label="state.txt_proj_bf16"),
+        SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_hid, label="prefix_hidden"),
+        nbytes=s_txt * dh * 2,
+        barrier_before=BarrierKind.DEVICE_FLUSH,
+        label="dit.prefix.load_txt_proj",
+    )
+
+    for b in range(cfg.dit_num_layers):
+        k_cache_off = prefix_k_base + b * layer_kv_bytes
+        v_cache_off = prefix_v_base + b * layer_kv_bytes
+        recorder.dispatch(
+            "dit_adaln_rmsnorm_bf16",
+            "dit_adaln_rmsnorm_bf16",
+            grid=(s_txt, 1, 1),
+            tg=(256, 1, 1),
+            bindings=(
+                SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_hid, label="prefix_hidden"),
+                SymbolicArgBinding.buffer(1, dit_weights_alloc_id, ones_gamma_off, label="ones_gamma"),
+                SymbolicArgBinding.buffer(2, dit_weights_alloc_id, zero_shift_off, label="zero_shift"),
+                SymbolicArgBinding.buffer(3, dit_weights_alloc_id, t0_scale1_off, label="t0_scale1"),
+                SymbolicArgBinding.buffer(4, scratch_alloc_id, slot_norm, label="prefix_normed"),
+                SymbolicArgBinding.buffer(5, params_alloc_id, _p(32), label="prefix_adaln1_p"),
+            ),
+            barrier_before=BarrierKind.DEVICE_FLUSH,
+            label=f"dit.prefix.b{b}.adaln1",
+        )
+        _emit_dit_linear(
+            recorder,
+            site_id=f"b{b}.qkv",
+            arm_name=arm_name,
+            promoted=promoted,
+            act_prep_kernel=act_prep_kernel,
+            trunk_gemm_kernel=trunk_gemm_kernel,
+            dit_weights_alloc_id=dit_weights_alloc_id,
+            dit_weight_offsets=dit_weight_offsets,
+            scratch_alloc_id=scratch_alloc_id,
+            params_alloc_id=params_alloc_id,
+            in_slot=slot_norm,
+            out_slot=slot_qkv,
+            slot_xq=slot_xq,
+            slot_ascale=slot_ascale,
+            m_tokens=s_txt,
+            n_out=3 * dh,
+            next_param=_p,
+            label_prefix="dit.prefix",
+        )
+        recorder.dispatch(
+            "dit_split_qkv_bf16",
+            "dit_split_qkv_bf16",
+            grid=(_div_ceil(s_txt * 3 * dh, 256), 1, 1),
+            tg=(256, 1, 1),
+            bindings=(
+                SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_qkv, label="QKV"),
+                SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_q, label="Q"),
+                SymbolicArgBinding.buffer(2, state_alloc_id, k_cache_off, label=f"prefix_kv_k.b{b}"),
+                SymbolicArgBinding.buffer(3, state_alloc_id, v_cache_off, label=f"prefix_kv_v.b{b}"),
+                SymbolicArgBinding.buffer(4, params_alloc_id, _p(32), label="prefix_split_qkv_p"),
+            ),
+            barrier_before=BarrierKind.DEVICE_FLUSH,
+            label=f"dit.prefix.b{b}.split_qkv_cache",
+        )
+        recorder.dispatch(
+            "dit_qk_norm_rope_nd_bf16",
+            "dit_qk_norm_rope_nd_bf16",
+            grid=(_div_ceil(2 * cfg.dit_num_heads, 4), s_txt, 1),
+            tg=(128, 1, 1),
+            bindings=(
+                SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_q, label="Q"),
+                SymbolicArgBinding.buffer(1, state_alloc_id, k_cache_off, label=f"prefix_kv_k.b{b}"),
+                SymbolicArgBinding.buffer(
+                    2, dit_weights_alloc_id, dit_weight_offsets[f"b{b}.norm_q"], label=f"b{b}.norm_q"
+                ),
+                SymbolicArgBinding.buffer(
+                    3, dit_weights_alloc_id, dit_weight_offsets[f"b{b}.norm_k"], label=f"b{b}.norm_k"
+                ),
+                SymbolicArgBinding.buffer(4, dit_weights_alloc_id, txt_pos_off, label="txt_pos_ids"),
+                SymbolicArgBinding.buffer(5, dit_weights_alloc_id, inv_freq_off, label="inv_freq"),
+                SymbolicArgBinding.buffer(6, params_alloc_id, _p(48), label="prefix_rope_p"),
+            ),
+            barrier_before=BarrierKind.DEVICE_FLUSH,
+            label=f"dit.prefix.b{b}.qk_norm_rope",
+        )
+        if b < cfg.dit_num_layers - 1:
+            recorder.dispatch(
+                "dit_flash_attn_nax_bf16_d128",
+                "dit_flash_attn_nax_bf16_d128",
+                grid=(_div_ceil(s_txt, 64), cfg.dit_num_heads, 1),
+                tg=(128, 1, 1),
+                bindings=(
+                    SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_q, label="Q"),
+                    SymbolicArgBinding.buffer(1, state_alloc_id, k_cache_off, label=f"prefix_kv_k.b{b}"),
+                    SymbolicArgBinding.buffer(2, state_alloc_id, v_cache_off, label=f"prefix_kv_v.b{b}"),
+                    SymbolicArgBinding.buffer(3, scratch_alloc_id, slot_attn, label="O"),
+                    SymbolicArgBinding.buffer(4, params_alloc_id, _p(64), label="prefix_attn_p"),
+                ),
+                barrier_before=BarrierKind.DEVICE_FLUSH,
+                label=f"dit.prefix.b{b}.causal_attn",
+            )
+            _emit_dit_linear(
+                recorder,
+                site_id=f"b{b}.out",
+                arm_name=arm_name,
+                promoted=promoted,
+                act_prep_kernel=act_prep_kernel,
+                trunk_gemm_kernel=trunk_gemm_kernel,
+                dit_weights_alloc_id=dit_weights_alloc_id,
+                dit_weight_offsets=dit_weight_offsets,
+                scratch_alloc_id=scratch_alloc_id,
+                params_alloc_id=params_alloc_id,
+                in_slot=slot_attn,
+                out_slot=slot_branch,
+                slot_xq=slot_xq,
+                slot_ascale=slot_ascale,
+                m_tokens=s_txt,
+                n_out=dh,
+                next_param=_p,
+                label_prefix="dit.prefix",
+            )
+            recorder.dispatch(
+                "dit_gated_residual_add_bf16",
+                "dit_gated_residual_add_bf16",
+                grid=(_div_ceil(s_txt * dh, 1024), 1, 1),
+                tg=(256, 1, 1),
+                bindings=(
+                    SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_hid, label="prefix_hidden"),
+                    SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_branch, label="attn_branch"),
+                    SymbolicArgBinding.buffer(2, dit_weights_alloc_id, t0_gate1_off, label="t0_gate1"),
+                    SymbolicArgBinding.buffer(3, params_alloc_id, _p(32), label="prefix_gate1_p"),
+                ),
+                barrier_before=BarrierKind.DEVICE_FLUSH,
+                label=f"dit.prefix.b{b}.gated_res_attn",
+            )
+            recorder.dispatch(
+                "dit_adaln_rmsnorm_bf16",
+                "dit_adaln_rmsnorm_bf16",
+                grid=(s_txt, 1, 1),
+                tg=(256, 1, 1),
+                bindings=(
+                    SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_hid, label="prefix_hidden"),
+                    SymbolicArgBinding.buffer(1, dit_weights_alloc_id, ones_gamma_off, label="ones_gamma"),
+                    SymbolicArgBinding.buffer(2, dit_weights_alloc_id, zero_shift_off, label="zero_shift"),
+                    SymbolicArgBinding.buffer(3, dit_weights_alloc_id, t0_scale2_off, label="t0_scale2"),
+                    SymbolicArgBinding.buffer(4, scratch_alloc_id, slot_norm, label="prefix_normed"),
+                    SymbolicArgBinding.buffer(5, params_alloc_id, _p(32), label="prefix_adaln2_p"),
+                ),
+                barrier_before=BarrierKind.DEVICE_FLUSH,
+                label=f"dit.prefix.b{b}.adaln2",
+            )
+            _emit_dit_linear(
+                recorder,
+                site_id=f"b{b}.gate_up",
+                arm_name=arm_name,
+                promoted=promoted,
+                act_prep_kernel=act_prep_kernel,
+                trunk_gemm_kernel=trunk_gemm_kernel,
+                dit_weights_alloc_id=dit_weights_alloc_id,
+                dit_weight_offsets=dit_weight_offsets,
+                scratch_alloc_id=scratch_alloc_id,
+                params_alloc_id=params_alloc_id,
+                in_slot=slot_norm,
+                out_slot=slot_gu,
+                slot_xq=slot_xq,
+                slot_ascale=slot_ascale,
+                m_tokens=s_txt,
+                n_out=2 * dffn,
+                next_param=_p,
+                label_prefix="dit.prefix",
+            )
+            recorder.dispatch(
+                "swiglu_bf16",
+                "swiglu_bf16",
+                grid=(_div_ceil(s_txt * dffn, 256), 1, 1),
+                tg=(256, 1, 1),
+                bindings=(
+                    SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_gu, label="gate_up"),
+                    SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_sw, label="swiglu_out"),
+                    SymbolicArgBinding.buffer(2, params_alloc_id, _p(32), label="prefix_sw_p"),
+                ),
+                barrier_before=BarrierKind.DEVICE_FLUSH,
+                label=f"dit.prefix.b{b}.swiglu",
+            )
+            _emit_dit_linear(
+                recorder,
+                site_id=f"b{b}.down",
+                arm_name=arm_name,
+                promoted=promoted,
+                act_prep_kernel=act_prep_kernel,
+                trunk_gemm_kernel=trunk_gemm_kernel,
+                dit_weights_alloc_id=dit_weights_alloc_id,
+                dit_weight_offsets=dit_weight_offsets,
+                scratch_alloc_id=scratch_alloc_id,
+                params_alloc_id=params_alloc_id,
+                in_slot=slot_sw,
+                out_slot=slot_branch,
+                slot_xq=slot_xq,
+                slot_ascale=slot_ascale,
+                m_tokens=s_txt,
+                n_out=dh,
+                next_param=_p,
+                label_prefix="dit.prefix",
+            )
+            recorder.dispatch(
+                "dit_gated_residual_add_bf16",
+                "dit_gated_residual_add_bf16",
+                grid=(_div_ceil(s_txt * dh, 1024), 1, 1),
+                tg=(256, 1, 1),
+                bindings=(
+                    SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_hid, label="prefix_hidden"),
+                    SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_branch, label="mlp_branch"),
+                    SymbolicArgBinding.buffer(2, dit_weights_alloc_id, t0_gate2_off, label="t0_gate2"),
+                    SymbolicArgBinding.buffer(3, params_alloc_id, _p(32), label="prefix_gate2_p"),
+                ),
+                barrier_before=BarrierKind.DEVICE_FLUSH,
+                label=f"dit.prefix.b{b}.gated_res_mlp",
+            )
+
+    # 5. Stateless Philox-4x32-10 initial latent draw -> BOTH latent_bf16 AND latent_f32
+    lat_f32_off = state_layout.region_by_name("latent_f32").offset_bytes
     lat_bf16_off = state_layout.region_by_name("latent_bf16").offset_bytes
     lat_elems = s_img * cfg.latent_channels
     recorder.dispatch(
@@ -415,6 +997,19 @@ def record_qwen21_encode_program(
         ),
         barrier_before=BarrierKind.DEVICE_FLUSH,
         label="diffusion.philox_init",
+    )
+    recorder.dispatch(
+        "diffusion_bf16_to_f32",
+        "diffusion_bf16_to_f32",
+        grid=(_div_ceil(lat_elems, 256), 1, 1),
+        tg=(256, 1, 1),
+        bindings=(
+            SymbolicArgBinding.buffer(0, state_alloc_id, lat_bf16_off, label="state.latent_bf16"),
+            SymbolicArgBinding.buffer(1, state_alloc_id, lat_f32_off, label="state.latent_f32"),
+            SymbolicArgBinding.buffer(2, params_alloc_id, _p(16), label="bf16_to_f32_p"),
+        ),
+        barrier_before=BarrierKind.DEVICE_FLUSH,
+        label="diffusion.init_latent_f32",
     )
 
     return {"scratch_bytes": scratch_bytes, "param_bytes": param_cursor}
@@ -431,6 +1026,7 @@ def record_qwen21_denoise_program(
     state_alloc_id: int,
     scalars_alloc_id: int,
     dit_weights_alloc_id: int,
+    dit_weight_offsets: Mapping[str, int],
     params_alloc_id: int,
     scratch_alloc_id: int,
     outlier_promoted_sites: Sequence[str] = (),
@@ -453,7 +1049,8 @@ def record_qwen21_denoise_program(
     lat_h = height // cfg.vae_scale_factor
     lat_w = width // cfg.vae_scale_factor
     s_img = lat_h * lat_w
-    s_max = s_img + cfg.max_text_tokens
+    s_txt = cfg.max_text_tokens
+    s_total = s_txt + s_img
     h = cfg.dit_hidden_size
     ffn = cfg.dit_ffn_size
 
@@ -474,21 +1071,27 @@ def record_qwen21_denoise_program(
     act_prep_kernel, trunk_gemm_kernel = _quant_prep_and_gemm_kernels(arm_name)
     promoted = frozenset(outlier_promoted_sites)
 
-    # Scratch layout mirroring verified qwen21_metal4_e2e.mm
-    hid_bytes = _align_up(s_max * h * 2, 256)
-    xq_bytes = _align_up(s_max * ffn * 1, 256)
-    ascale_bytes = _align_up(s_max * (ffn // 128) * 4, 256)
-    qkv_bytes = _align_up(s_max * 3 * h * 2, 256)
-    gu_bytes = _align_up(s_max * 2 * ffn * 2, 256)
-    sw_bytes = _align_up(s_max * ffn * 2, 256)
-    vpred_bytes = _align_up(s_img * cfg.latent_channels * 2, 256)
+    # Distinct, non-aliasing scratch layout with separate Q, K, V and prefix+image KV concat buffers
+    hid_bytes = align_up(s_img * h * 2, 256)
+    xq_bytes = align_up(s_img * ffn * 1, 256)
+    ascale_bytes = align_up(s_img * (ffn // 128) * 4, 256)
+    qkv_bytes = align_up(s_img * 3 * h * 2, 256)
+    kv_cat_bytes = align_up(s_total * h * 2, 256)
+    gu_bytes = align_up(s_img * 2 * ffn * 2, 256)
+    sw_bytes = align_up(s_img * ffn * 2, 256)
+    vpred_bytes = align_up(s_img * cfg.latent_channels * 2, 256)
 
     slot_hid = 0
     slot_norm = slot_hid + hid_bytes
     slot_xq = slot_norm + hid_bytes
     slot_ascale = slot_xq + xq_bytes
     slot_qkv = slot_ascale + ascale_bytes
-    slot_attn = slot_qkv + qkv_bytes
+    slot_q = slot_qkv + qkv_bytes
+    slot_k = slot_q + hid_bytes
+    slot_v = slot_k + hid_bytes
+    slot_k_cat = slot_v + hid_bytes
+    slot_v_cat = slot_k_cat + kv_cat_bytes
+    slot_attn = slot_v_cat + kv_cat_bytes
     slot_gu = slot_attn + hid_bytes
     slot_sw = slot_gu + gu_bytes
     slot_branch = slot_sw + sw_bytes
@@ -497,14 +1100,28 @@ def record_qwen21_denoise_program(
 
     lat_f32_off = state_layout.region_by_name("latent_f32").offset_bytes
     lat_bf16_off = state_layout.region_by_name("latent_bf16").offset_bytes
+    prefix_k_base = state_layout.region_by_name("prefix_kv_k_bf16").offset_bytes
+    prefix_v_base = state_layout.region_by_name("prefix_kv_v_bf16").offset_bytes
     mod_off = state_layout.region_by_name("mod_tables_bf16").offset_bytes
+    layer_kv_bytes = s_txt * h * 2
+
+    # Distinct per-role AdaLN modulation offsets inside STATE_ROWS.mod_tables_bf16
+    scale1_off = mod_off + 0 * h * 2
+    gate1_off = mod_off + 1 * h * 2
+    scale2_off = mod_off + 2 * h * 2
+    gate2_off = mod_off + 3 * h * 2
+
+    zero_shift_off = dit_weight_offsets["zero_shift_bf16"]
+    ones_gamma_off = dit_weight_offsets["ones_gamma_bf16"]
+    pos_ids_off = dit_weight_offsets[f"pos_ids_{width}x{height}_i32"]
+    inv_freq_off = dit_weight_offsets["inv_freq_f32"]
 
     param_cursor = 0
 
     def _p(sz: int = 64) -> int:
         nonlocal param_cursor
         off = param_cursor
-        param_cursor += _align_up(sz, 64)
+        param_cursor += align_up(sz, 64)
         return off
 
     # 1. img_in projection (always lossless BF16)
@@ -515,7 +1132,9 @@ def record_qwen21_denoise_program(
         tg=(128, 1, 1),
         bindings=(
             SymbolicArgBinding.buffer(0, state_alloc_id, lat_bf16_off, label="latent_bf16"),
-            SymbolicArgBinding.buffer(1, dit_weights_alloc_id, 0, label="img_in.weight"),
+            SymbolicArgBinding.buffer(
+                1, dit_weights_alloc_id, dit_weight_offsets["img_in.weight"], label="img_in.weight"
+            ),
             SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_hid, label="hidden"),
             SymbolicArgBinding.buffer(3, params_alloc_id, _p(64), label="img_in_p"),
         ),
@@ -523,130 +1142,145 @@ def record_qwen21_denoise_program(
         label="dit.img_in",
     )
 
-    def _emit_linear(site_id: str, in_slot: int, out_slot: int, n_out: int, k_in: int) -> None:
-        if arm_name == "bf16" or site_id in promoted:
-            recorder.dispatch(
-                "gemm_bf16_out_128x64",
-                "gemm_bf16_out_128x64",
-                grid=(_div_ceil(n_out, 64), _div_ceil(s_max, 128), 1),
-                tg=(128, 1, 1),
-                bindings=(
-                    SymbolicArgBinding.buffer(0, scratch_alloc_id, in_slot, label="A_bf16"),
-                    SymbolicArgBinding.buffer(1, dit_weights_alloc_id, 0, label=f"{site_id}.bf16"),
-                    SymbolicArgBinding.buffer(2, scratch_alloc_id, out_slot, label="C_bf16"),
-                    SymbolicArgBinding.buffer(3, params_alloc_id, _p(64), label=f"{site_id}.gemm_p"),
-                ),
-                barrier_before=BarrierKind.DEVICE_FLUSH,
-                label=f"dit.{site_id}.bf16",
-            )
-            return
-
-        assert act_prep_kernel is not None
-        prep_args = [
-            SymbolicArgBinding.buffer(0, scratch_alloc_id, in_slot, label="X_bf16"),
-            SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_xq, label="X_i8"),
-            SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_ascale, label="X_scale"),
-        ]
-        if arm_name in ("w8a8_rot", "w8a8_two_rot"):
-            prep_args.append(
-                SymbolicArgBinding.buffer(3, dit_weights_alloc_id, 0, label=f"{site_id}.inv_smooth")
-            )
-            prep_args.append(
-                SymbolicArgBinding.buffer(4, params_alloc_id, _p(32), label=f"{site_id}.prep_p")
-            )
-        else:
-            prep_args.append(
-                SymbolicArgBinding.buffer(3, params_alloc_id, _p(32), label=f"{site_id}.prep_p")
-            )
-
-        recorder.dispatch(
-            act_prep_kernel,
-            act_prep_kernel,
-            grid=(s_max, 1, 1),
-            tg=(256, 1, 1),
-            bindings=tuple(prep_args),
-            barrier_before=BarrierKind.DEVICE_FLUSH,
-            label=f"dit.{site_id}.act_prep",
-        )
-        recorder.dispatch(
-            trunk_gemm_kernel,
-            trunk_gemm_kernel,
-            grid=(_div_ceil(n_out, 128), _div_ceil(s_max, 64), 1),
-            tg=(128, 1, 1),
-            bindings=(
-                SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_xq, label="A_i8"),
-                SymbolicArgBinding.buffer(1, dit_weights_alloc_id, 0, label=f"{site_id}.w_i8"),
-                SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_ascale, label="a_scale"),
-                SymbolicArgBinding.buffer(3, dit_weights_alloc_id, 0, label=f"{site_id}.w_scale"),
-                SymbolicArgBinding.buffer(4, scratch_alloc_id, out_slot, label="C_bf16"),
-                SymbolicArgBinding.buffer(5, params_alloc_id, _p(64), label=f"{site_id}.gemm_p"),
-            ),
-            barrier_before=BarrierKind.DEVICE_FLUSH,
-            label=f"dit.{site_id}.{arm_name}",
-        )
-
-    # 2. 32 Single-Stream Block-Causal DiT layers
+    # 2. 32 Single-Stream Block-Causal DiT layers consuming cached prefix KV from DIFFUSION_ENCODE
     for b in range(cfg.dit_num_layers):
-        # Attention branch: scale-only LayerNorm AdaLN -> fused QKV -> QK-RMSNorm + 3D RoPE -> FlashAttn -> out -> tanh gated residual
+        k_cache_off = prefix_k_base + b * layer_kv_bytes
+        v_cache_off = prefix_v_base + b * layer_kv_bytes
+
         recorder.dispatch(
             "dit_adaln_rmsnorm_bf16",
             "dit_adaln_rmsnorm_bf16",
-            grid=(s_max, 1, 1),
+            grid=(s_img, 1, 1),
             tg=(256, 1, 1),
             bindings=(
                 SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_hid, label="hidden"),
-                SymbolicArgBinding.buffer(1, dit_weights_alloc_id, 0, label="unused_gamma"),
-                SymbolicArgBinding.buffer(2, state_alloc_id, mod_off, label="unused_shift"),
-                SymbolicArgBinding.buffer(3, state_alloc_id, mod_off, label="scale1"),
+                SymbolicArgBinding.buffer(1, dit_weights_alloc_id, ones_gamma_off, label="ones_gamma"),
+                SymbolicArgBinding.buffer(2, dit_weights_alloc_id, zero_shift_off, label="zero_shift"),
+                SymbolicArgBinding.buffer(3, state_alloc_id, scale1_off, label="scale1"),
                 SymbolicArgBinding.buffer(4, scratch_alloc_id, slot_norm, label="normed"),
                 SymbolicArgBinding.buffer(5, params_alloc_id, _p(32), label="adaln1_p"),
             ),
             barrier_before=BarrierKind.DEVICE_FLUSH,
             label=f"dit.b{b}.adaln1",
         )
-        _emit_linear(f"b{b}.qkv", slot_norm, slot_qkv, 3 * h, h)
+        _emit_dit_linear(
+            recorder,
+            site_id=f"b{b}.qkv",
+            arm_name=arm_name,
+            promoted=promoted,
+            act_prep_kernel=act_prep_kernel,
+            trunk_gemm_kernel=trunk_gemm_kernel,
+            dit_weights_alloc_id=dit_weights_alloc_id,
+            dit_weight_offsets=dit_weight_offsets,
+            scratch_alloc_id=scratch_alloc_id,
+            params_alloc_id=params_alloc_id,
+            in_slot=slot_norm,
+            out_slot=slot_qkv,
+            slot_xq=slot_xq,
+            slot_ascale=slot_ascale,
+            m_tokens=s_img,
+            n_out=3 * h,
+            next_param=_p,
+            label_prefix="dit",
+        )
+        recorder.dispatch(
+            "dit_split_qkv_bf16",
+            "dit_split_qkv_bf16",
+            grid=(_div_ceil(s_img * 3 * h, 256), 1, 1),
+            tg=(256, 1, 1),
+            bindings=(
+                SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_qkv, label="QKV"),
+                SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_q, label="Q"),
+                SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_k, label="K"),
+                SymbolicArgBinding.buffer(3, scratch_alloc_id, slot_v, label="V"),
+                SymbolicArgBinding.buffer(4, params_alloc_id, _p(32), label="split_qkv_p"),
+            ),
+            barrier_before=BarrierKind.DEVICE_FLUSH,
+            label=f"dit.b{b}.split_qkv",
+        )
         recorder.dispatch(
             "dit_qk_norm_rope_nd_bf16",
             "dit_qk_norm_rope_nd_bf16",
-            grid=(_div_ceil(2 * cfg.dit_num_heads, 4), s_max, 1),
+            grid=(_div_ceil(2 * cfg.dit_num_heads, 4), s_img, 1),
             tg=(128, 1, 1),
             bindings=(
-                SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_qkv, label="Q"),
-                SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_qkv, label="K"),
-                SymbolicArgBinding.buffer(2, dit_weights_alloc_id, 0, label=f"b{b}.norm_q"),
-                SymbolicArgBinding.buffer(3, dit_weights_alloc_id, 0, label=f"b{b}.norm_k"),
-                SymbolicArgBinding.buffer(4, dit_weights_alloc_id, 0, label="pos_ids_3d"),
-                SymbolicArgBinding.buffer(5, dit_weights_alloc_id, 0, label="inv_freq"),
+                SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_q, label="Q"),
+                SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_k, label="K"),
+                SymbolicArgBinding.buffer(
+                    2, dit_weights_alloc_id, dit_weight_offsets[f"b{b}.norm_q"], label=f"b{b}.norm_q"
+                ),
+                SymbolicArgBinding.buffer(
+                    3, dit_weights_alloc_id, dit_weight_offsets[f"b{b}.norm_k"], label=f"b{b}.norm_k"
+                ),
+                SymbolicArgBinding.buffer(4, dit_weights_alloc_id, pos_ids_off, label="pos_ids_3d"),
+                SymbolicArgBinding.buffer(5, dit_weights_alloc_id, inv_freq_off, label="inv_freq"),
                 SymbolicArgBinding.buffer(6, params_alloc_id, _p(48), label="rope_p"),
             ),
             barrier_before=BarrierKind.DEVICE_FLUSH,
             label=f"dit.b{b}.qk_norm_rope",
         )
+        # Concatenate cached text prefix KV [S_txt, H] + current image KV [S_img, H] -> [S_total, H]
+        recorder.dispatch(
+            "dit_concat_kv_bf16",
+            "dit_concat_kv_bf16",
+            grid=(_div_ceil(s_total * h, 256), 1, 1),
+            tg=(256, 1, 1),
+            bindings=(
+                SymbolicArgBinding.buffer(0, state_alloc_id, k_cache_off, label=f"prefix_kv_k.b{b}"),
+                SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_k, label="img_k"),
+                SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_k_cat, label="k_cat"),
+                SymbolicArgBinding.buffer(3, state_alloc_id, v_cache_off, label=f"prefix_kv_v.b{b}"),
+                SymbolicArgBinding.buffer(4, scratch_alloc_id, slot_v, label="img_v"),
+                SymbolicArgBinding.buffer(5, scratch_alloc_id, slot_v_cat, label="v_cat"),
+                SymbolicArgBinding.buffer(6, params_alloc_id, _p(32), label="concat_kv_p"),
+            ),
+            barrier_before=BarrierKind.DEVICE_FLUSH,
+            label=f"dit.b{b}.concat_prefix_kv",
+        )
         recorder.dispatch(
             "dit_flash_attn_nax_bf16_d128",
             "dit_flash_attn_nax_bf16_d128",
-            grid=(_div_ceil(s_max, 64), cfg.dit_num_heads, 1),
+            grid=(_div_ceil(s_img, 64), cfg.dit_num_heads, 1),
             tg=(128, 1, 1),
             bindings=(
-                SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_qkv, label="Q"),
-                SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_qkv, label="K"),
-                SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_qkv, label="V"),
+                SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_q, label="Q"),
+                SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_k_cat, label="K_cat"),
+                SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_v_cat, label="V_cat"),
                 SymbolicArgBinding.buffer(3, scratch_alloc_id, slot_attn, label="O"),
                 SymbolicArgBinding.buffer(4, params_alloc_id, _p(64), label="attn_p"),
             ),
             barrier_before=BarrierKind.DEVICE_FLUSH,
             label=f"dit.b{b}.flash_attn",
         )
-        _emit_linear(f"b{b}.out", slot_attn, slot_branch, h, h)
+        _emit_dit_linear(
+            recorder,
+            site_id=f"b{b}.out",
+            arm_name=arm_name,
+            promoted=promoted,
+            act_prep_kernel=act_prep_kernel,
+            trunk_gemm_kernel=trunk_gemm_kernel,
+            dit_weights_alloc_id=dit_weights_alloc_id,
+            dit_weight_offsets=dit_weight_offsets,
+            scratch_alloc_id=scratch_alloc_id,
+            params_alloc_id=params_alloc_id,
+            in_slot=slot_attn,
+            out_slot=slot_branch,
+            slot_xq=slot_xq,
+            slot_ascale=slot_ascale,
+            m_tokens=s_img,
+            n_out=h,
+            next_param=_p,
+            label_prefix="dit",
+        )
         recorder.dispatch(
             "dit_gated_residual_add_bf16",
             "dit_gated_residual_add_bf16",
-            grid=(_div_ceil(s_max * h, 1024), 1, 1),
+            grid=(_div_ceil(s_img * h, 1024), 1, 1),
             tg=(256, 1, 1),
             bindings=(
                 SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_hid, label="hidden"),
                 SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_branch, label="attn_branch"),
-                SymbolicArgBinding.buffer(2, state_alloc_id, mod_off, label="gate1"),
+                SymbolicArgBinding.buffer(2, state_alloc_id, gate1_off, label="gate1"),
                 SymbolicArgBinding.buffer(3, params_alloc_id, _p(32), label="gate1_p"),
             ),
             barrier_before=BarrierKind.DEVICE_FLUSH,
@@ -657,24 +1291,43 @@ def record_qwen21_denoise_program(
         recorder.dispatch(
             "dit_adaln_rmsnorm_bf16",
             "dit_adaln_rmsnorm_bf16",
-            grid=(s_max, 1, 1),
+            grid=(s_img, 1, 1),
             tg=(256, 1, 1),
             bindings=(
                 SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_hid, label="hidden"),
-                SymbolicArgBinding.buffer(1, dit_weights_alloc_id, 0, label="unused_gamma"),
-                SymbolicArgBinding.buffer(2, state_alloc_id, mod_off, label="unused_shift"),
-                SymbolicArgBinding.buffer(3, state_alloc_id, mod_off, label="scale2"),
+                SymbolicArgBinding.buffer(1, dit_weights_alloc_id, ones_gamma_off, label="ones_gamma"),
+                SymbolicArgBinding.buffer(2, dit_weights_alloc_id, zero_shift_off, label="zero_shift"),
+                SymbolicArgBinding.buffer(3, state_alloc_id, scale2_off, label="scale2"),
                 SymbolicArgBinding.buffer(4, scratch_alloc_id, slot_norm, label="normed"),
                 SymbolicArgBinding.buffer(5, params_alloc_id, _p(32), label="adaln2_p"),
             ),
             barrier_before=BarrierKind.DEVICE_FLUSH,
             label=f"dit.b{b}.adaln2",
         )
-        _emit_linear(f"b{b}.gate_up", slot_norm, slot_gu, 2 * ffn, h)
+        _emit_dit_linear(
+            recorder,
+            site_id=f"b{b}.gate_up",
+            arm_name=arm_name,
+            promoted=promoted,
+            act_prep_kernel=act_prep_kernel,
+            trunk_gemm_kernel=trunk_gemm_kernel,
+            dit_weights_alloc_id=dit_weights_alloc_id,
+            dit_weight_offsets=dit_weight_offsets,
+            scratch_alloc_id=scratch_alloc_id,
+            params_alloc_id=params_alloc_id,
+            in_slot=slot_norm,
+            out_slot=slot_gu,
+            slot_xq=slot_xq,
+            slot_ascale=slot_ascale,
+            m_tokens=s_img,
+            n_out=2 * ffn,
+            next_param=_p,
+            label_prefix="dit",
+        )
         recorder.dispatch(
             "swiglu_bf16",
             "swiglu_bf16",
-            grid=(_div_ceil(s_max * ffn, 256), 1, 1),
+            grid=(_div_ceil(s_img * ffn, 256), 1, 1),
             tg=(256, 1, 1),
             bindings=(
                 SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_gu, label="gate_up"),
@@ -684,16 +1337,35 @@ def record_qwen21_denoise_program(
             barrier_before=BarrierKind.DEVICE_FLUSH,
             label=f"dit.b{b}.swiglu",
         )
-        _emit_linear(f"b{b}.down", slot_sw, slot_branch, h, ffn)
+        _emit_dit_linear(
+            recorder,
+            site_id=f"b{b}.down",
+            arm_name=arm_name,
+            promoted=promoted,
+            act_prep_kernel=act_prep_kernel,
+            trunk_gemm_kernel=trunk_gemm_kernel,
+            dit_weights_alloc_id=dit_weights_alloc_id,
+            dit_weight_offsets=dit_weight_offsets,
+            scratch_alloc_id=scratch_alloc_id,
+            params_alloc_id=params_alloc_id,
+            in_slot=slot_sw,
+            out_slot=slot_branch,
+            slot_xq=slot_xq,
+            slot_ascale=slot_ascale,
+            m_tokens=s_img,
+            n_out=h,
+            next_param=_p,
+            label_prefix="dit",
+        )
         recorder.dispatch(
             "dit_gated_residual_add_bf16",
             "dit_gated_residual_add_bf16",
-            grid=(_div_ceil(s_max * h, 1024), 1, 1),
+            grid=(_div_ceil(s_img * h, 1024), 1, 1),
             tg=(256, 1, 1),
             bindings=(
                 SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_hid, label="hidden"),
                 SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_branch, label="mlp_branch"),
-                SymbolicArgBinding.buffer(2, state_alloc_id, mod_off, label="gate2"),
+                SymbolicArgBinding.buffer(2, state_alloc_id, gate2_off, label="gate2"),
                 SymbolicArgBinding.buffer(3, params_alloc_id, _p(32), label="gate2_p"),
             ),
             barrier_before=BarrierKind.DEVICE_FLUSH,
@@ -708,9 +1380,11 @@ def record_qwen21_denoise_program(
         tg=(256, 1, 1),
         bindings=(
             SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_hid, label="img_hidden"),
-            SymbolicArgBinding.buffer(1, dit_weights_alloc_id, 0, label="unused_gamma"),
-            SymbolicArgBinding.buffer(2, state_alloc_id, mod_off, label="unused_shift"),
-            SymbolicArgBinding.buffer(3, state_alloc_id, mod_off, label="norm_out_scale"),
+            SymbolicArgBinding.buffer(1, dit_weights_alloc_id, ones_gamma_off, label="ones_gamma"),
+            SymbolicArgBinding.buffer(2, dit_weights_alloc_id, zero_shift_off, label="zero_shift"),
+            SymbolicArgBinding.buffer(
+                3, dit_weights_alloc_id, dit_weight_offsets["norm_out_scales_bf16"], label="norm_out_scale"
+            ),
             SymbolicArgBinding.buffer(4, scratch_alloc_id, slot_norm, label="norm_out"),
             SymbolicArgBinding.buffer(5, params_alloc_id, _p(32), label="norm_out_p"),
         ),
@@ -724,7 +1398,9 @@ def record_qwen21_denoise_program(
         tg=(128, 1, 1),
         bindings=(
             SymbolicArgBinding.buffer(0, scratch_alloc_id, slot_norm, label="norm_out"),
-            SymbolicArgBinding.buffer(1, dit_weights_alloc_id, 0, label="proj_out.weight"),
+            SymbolicArgBinding.buffer(
+                1, dit_weights_alloc_id, dit_weight_offsets["proj_out.weight"], label="proj_out.weight"
+            ),
             SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_vpred, label="v_pred"),
             SymbolicArgBinding.buffer(3, params_alloc_id, _p(64), label="proj_out_p"),
         ),
@@ -741,7 +1417,9 @@ def record_qwen21_denoise_program(
             SymbolicArgBinding.buffer(0, state_alloc_id, lat_f32_off, label="latent_f32"),
             SymbolicArgBinding.buffer(1, scratch_alloc_id, slot_vpred, label="v_cond"),
             SymbolicArgBinding.buffer(2, scratch_alloc_id, slot_vpred, label="v_uncond"),
-            SymbolicArgBinding.buffer(3, dit_weights_alloc_id, 0, label="sigma_tbl"),
+            SymbolicArgBinding.buffer(
+                3, dit_weights_alloc_id, dit_weight_offsets["turbo_sigmas_f32"], label="sigma_tbl"
+            ),
             SymbolicArgBinding.buffer(4, scalars_alloc_id, 0, label="step_idx"),
             SymbolicArgBinding.buffer(5, state_alloc_id, lat_bf16_off, label="latent_bf16_mirror"),
             SymbolicArgBinding.buffer(6, params_alloc_id, _p(32), label="euler_p"),
@@ -812,7 +1490,6 @@ def pack_qwen21_checkpoint_weights(
                 payloads[f"dit.{planned.export_name}"] = f32_to_bf16_bytes(arr)
         elif planned.precision in ("w8a8_rot", "w8a8_two_rot"):
             use_two = planned.precision == "w8a8_two_rot"
-            # Determine site_id from export_name ("transformer_blocks.<b>.attn.qkv.weight" -> "b<b>.qkv")
             site_id = _export_name_to_site_id(planned.export_name)
             smooth_s: NDArray[np.float64] | None = None
             if act_rms_by_site is not None and site_id in act_rms_by_site:
@@ -841,7 +1518,12 @@ def pack_qwen21_checkpoint_weights(
         vae_store = CheckpointTensorStore(vae_dir)
         for v_ten in vae_plan.tensors:
             if v_ten.key not in vae_store:
-                continue
+                if v_ten.kind == "bias":
+                    continue
+                raise KeyError(
+                    f"Missing required VAE checkpoint tensor {v_ten.key!r} "
+                    f"(kind={v_ten.kind}) in {vae_dir}"
+                )
             arr = vae_store.read_f32(v_ten.key)
             if v_ten.kind == "conv2d":
                 payloads[f"vae.{v_ten.key}"] = pack_conv2d_weight_for_im2col_bf16(arr)
@@ -892,17 +1574,6 @@ def build_prepared_artifacts(
 ) -> Any:
     """``smelt.cli.main`` preparation hook returning validated Contract-v4 ``PreparedBuildArtifacts``."""
     from smelt.components.capacity import ProgramKind, VisionCapacity
-    from smelt.preparation.diffusion import (
-        AudioPcmFormat,
-        DiffusionDeliveryContract,
-        IterationBounds,
-        MediaBucketSpec,
-        MediaModality,
-        MediaPixelFormat,
-        bind_diffusion_dims,
-        bind_media_output_bytes,
-        expected_visual_output_bytes,
-    )
     from smelt.components.state import ContinuationPoolLayout, StateRegion
     from smelt.preparation.contract import (
         CacheGeometryContract,
@@ -917,6 +1588,17 @@ def build_prepared_artifacts(
         DynamicCapacityGroup,
         Sizing,
     )
+    from smelt.preparation.diffusion import (
+        AudioPcmFormat,
+        DiffusionDeliveryContract,
+        IterationBounds,
+        MediaBucketSpec,
+        MediaModality,
+        MediaPixelFormat,
+        bind_diffusion_dims,
+        bind_media_output_bytes,
+        expected_visual_output_bytes,
+    )
     from smelt.preparation.programs import (
         ProgramCatalog,
         ProgramRecorder,
@@ -928,25 +1610,7 @@ def build_prepared_artifacts(
     cm = CompactMode(compact) if not isinstance(compact, CompactMode) else compact
     cfg = config or Qwen21ModelConfig()
     if context_limit is not None and context_limit > 0:
-        cfg = Qwen21ModelConfig(
-            dit_num_layers=cfg.dit_num_layers,
-            dit_hidden_size=cfg.dit_hidden_size,
-            dit_ffn_size=cfg.dit_ffn_size,
-            dit_num_heads=cfg.dit_num_heads,
-            dit_head_dim=cfg.dit_head_dim,
-            latent_channels=cfg.latent_channels,
-            vae_scale_factor=cfg.vae_scale_factor,
-            vae_out_channels=cfg.vae_out_channels,
-            text_num_layers=cfg.text_num_layers,
-            text_hidden_size=cfg.text_hidden_size,
-            text_ffn_size=cfg.text_ffn_size,
-            text_num_q_heads=cfg.text_num_q_heads,
-            text_num_kv_heads=cfg.text_num_kv_heads,
-            text_head_dim=cfg.text_head_dim,
-            vocab_size=cfg.vocab_size,
-            max_text_tokens=int(context_limit),
-            vae=cfg.vae,
-        )
+        cfg = replace(cfg, max_text_tokens=int(context_limit))
 
     eff_max_active = int(max_active) if max_active is not None and max_active > 0 else 1
     bucket_pairs = tuple(buckets) if buckets is not None else DEFAULT_QWEN21_BUCKETS
@@ -984,20 +1648,25 @@ def build_prepared_artifacts(
         ),
     )
 
-    # Persistent 16 KiB-aligned weight arenas (DiT + RGBA VAE + Qwen3-VL-8B text encoder)
-    dit_weight_bytes = max(16_384, dit_plan.estimated_dit_bytes)
-    vae_weight_bytes = max(16_384, vae_plan.total_raw_bytes)
-    # Conservative BF16/compact estimate for Qwen3-VL-8B text encoder trunk
-    text_params = (
-        cfg.vocab_size * cfg.text_hidden_size
-        + cfg.text_num_layers
-        * (
-            cfg.text_hidden_size * (cfg.text_hidden_size + 2 * cfg.text_num_kv_heads * cfg.text_head_dim)
-            + cfg.text_hidden_size * cfg.text_hidden_size
-            + 3 * cfg.text_hidden_size * cfg.text_ffn_size
-        )
+    # Deterministic per-tensor byte layouts for all 3 persistent weight arenas
+    text_weight_offsets, text_weight_bytes = build_qwen21_text_weight_layout(cfg)
+    dit_weight_offsets, dit_weight_bytes = build_qwen21_dit_weight_layout(
+        cfg,
+        dit_plan,
+        bucket_pairs=bucket_pairs,
+        num_steps=default_steps,
     )
-    text_weight_bytes = max(16_384, int(text_params * 1.4))  # ~11.2 bpw with BF16-ExpPairHuff-v2
+
+    vae_offsets: dict[str, int] = {}
+    vae_cursor = 0
+    for vt in vae_plan.tensors:
+        vae_offsets[vt.key] = vae_cursor
+        vae_cursor += align_up(vt.packed_bytes, 128)
+    vae_offsets["vae.latents_mean_f32"] = vae_cursor
+    vae_cursor += align_up(cfg.latent_channels * 4, 128)
+    vae_offsets["vae.latents_std_f32"] = vae_cursor
+    vae_cursor += align_up(cfg.latent_channels * 4, 128)
+    vae_weight_bytes = align_up(max(16_384, vae_cursor), 16_384)
 
     dit_weights_alloc = storage.allocate_persistent("weights.dit", dit_weight_bytes)
     vae_weights_alloc = storage.allocate_persistent("weights.vae_decoder", vae_weight_bytes)
@@ -1009,15 +1678,8 @@ def build_prepared_artifacts(
     )
     scalars_alloc = storage.allocate_retained("abi.scalars", nbytes=4096, alignment=256)
     media_out_alloc = storage.allocate_retained("abi.media_out", nbytes=max_vis_bytes, alignment=256)
-    params_alloc = storage.allocate_retained("abi.params", nbytes=2 * 1024 * 1024, alignment=256)
+    params_alloc = storage.allocate_retained("abi.params", nbytes=4 * 1024 * 1024, alignment=256)
     scratch_arena = storage.allocate_scratch_arena()
-
-    # Pre-assign deterministic offsets for VAE tensors inside `weights.vae_decoder`
-    vae_offsets: dict[str, int] = {}
-    vae_cursor = 0
-    for vt in vae_plan.tensors:
-        vae_offsets[vt.key] = vae_cursor
-        vae_cursor += _align_up(vt.packed_bytes, 128)
 
     catalog = ProgramCatalog()
     bucket_specs: list[MediaBucketSpec] = []
@@ -1049,15 +1711,19 @@ def build_prepared_artifacts(
         enc_meta = record_qwen21_encode_program(
             enc_rec,
             cfg=cfg,
+            arm_name=arm_name,
             width=w,
             height=h,
             state_layout=state_layout,
             state_alloc_id=state_alloc.id,
             scalars_alloc_id=scalars_alloc.id,
             text_weights_alloc_id=text_weights_alloc.id,
+            text_weight_offsets=text_weight_offsets,
             dit_weights_alloc_id=dit_weights_alloc.id,
+            dit_weight_offsets=dit_weight_offsets,
             params_alloc_id=params_alloc.id,
             scratch_alloc_id=scratch_arena.id,
+            outlier_promoted_sites=dit_plan.outlier_promoted_sites,
         )
         catalog.add_program(enc_rec.finalize())
 
@@ -1081,6 +1747,7 @@ def build_prepared_artifacts(
             state_alloc_id=state_alloc.id,
             scalars_alloc_id=scalars_alloc.id,
             dit_weights_alloc_id=dit_weights_alloc.id,
+            dit_weight_offsets=dit_weight_offsets,
             params_alloc_id=params_alloc.id,
             scratch_alloc_id=scratch_arena.id,
             outlier_promoted_sites=dit_plan.outlier_promoted_sites,
@@ -1112,7 +1779,6 @@ def build_prepared_artifacts(
             params_alloc_id=params_alloc.id,
             scratch_alloc_id=scratch_arena.id,
             media_out_alloc_id=media_out_alloc.id,
-            scalars_alloc_id=scalars_alloc.id,
         )
         catalog.add_program(dec_rec.finalize())
 
@@ -1140,7 +1806,7 @@ def build_prepared_artifacts(
             )
         )
 
-    storage.update_scratch_arena_bytes(_align_up(peak_scratch_bytes, 16_384))
+    storage.update_scratch_arena_bytes(align_up(peak_scratch_bytes, 16_384))
 
     iterations = (
         IterationBounds(min_steps=4, default_steps=8, max_steps=16)
@@ -1280,7 +1946,9 @@ __all__ = [
     "QWEN3_VL_8B_VOCAB_SIZE",
     "Qwen21ModelConfig",
     "build_prepared_artifacts",
+    "build_qwen21_dit_weight_layout",
     "build_qwen21_state_layout",
+    "build_qwen21_text_weight_layout",
     "pack_qwen21_checkpoint_weights",
     "record_qwen21_denoise_program",
     "record_qwen21_encode_program",
